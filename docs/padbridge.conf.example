@@ -8,11 +8,18 @@ mode = dualsense
 # Rumble (both methods)
 rumble_strength = 100     # percent, 0-200
 swap_motors = 0
+# Response curve, 0.3-3: below 1 lifts weak rumble, 1 is linear. Defaults:
+# 0.6 for the Xbox method (KCD2's gentle effects, doors and menus at 4-10%,
+# are felt), 1.0 for the DualSense method. Uncomment to set both.
+# rumble_gamma = 0.6
+rumble_floor = 0          # lowest motor level for any nonzero rumble, 0-200
 
 # Keep the pad connected to the game while it sleeps, and carry on when it wakes
 keep_alive = 1
 
-# ~/Library/Logs/padbridge.log: 0 off, 1 events, 2 every input and rumble change
+# ~/Library/Logs/padbridge.log: 0 off, 1 events, 2 also every rumble change
+# (Xbox: the game's XInput values, the motor levels, each motor report;
+# DualSense: also every input change)
 log = 1
 
 # --- DualSense method only ---
@@ -24,9 +31,7 @@ view = touchpad
 button3 = create
 button6 = mute
 rumble_max = 180          # soft ceiling for strong rumble, 1-255 (255: none)
-rumble_floor = 0          # lowest motor level for any nonzero rumble, 0-200
 rumble_release_ms = 30    # fade-out time for falling levels
-rumble_gamma = 1.0        # response curve, 0.3-3: below 1 lifts weak rumble (0.7, 0.5)
 # Run the input and rumble threads at user-interactive priority
 boost = 1
 # Wine debug channels for the game's Wine processes, for diagnosis (e.g. +xinput)

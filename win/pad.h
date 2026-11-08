@@ -5,7 +5,7 @@
 #include <windows.h>
 #include <stdint.h>
 
-#define PB_WIN_VERSION "0.4.0"
+#define PB_WIN_VERSION "0.5.0"
 
 #define PAD_VID 0x2DC8
 #define PAD_PID 0x3016
@@ -37,8 +37,9 @@ BOOL pad_get(pad_state *out, DWORD *seq);
 // Motor levels, 0.0-1.0: low-frequency (left, heavy) and high-frequency (right).
 void pad_rumble(float low, float high);
 
-// Stops the motors (the game is unloading the DLL).
-void pad_stop(void);
+// The motor levels (0-255, left and right) pad_rumble(low, high) ends up at,
+// after swap_motors, rumble_gamma, rumble_strength and rumble_floor.
+void pad_motor_levels(float low, float high, uint8_t *left, uint8_t *right);
 
 // Logging to ~/Library/Logs/padbridge.log, shared with padbridge.dylib.
 void pad_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -49,5 +50,7 @@ typedef struct {
     int keep_alive;      // keep reporting a connected, centred pad while it sleeps
     int strength;        // rumble strength, percent
     int swap_motors;
+    double gamma;        // rumble response curve: 1 linear, below 1 lifts weak rumble
+    int floor;           // lowest motor level for any nonzero rumble, 0-200
 } pad_config;
 extern pad_config pad_cfg;

@@ -87,11 +87,24 @@ DWORD WINAPI XInputGetState(DWORD index, XINPUT_STATE *st) {
 DWORD WINAPI XInputGetStateEx(DWORD index, XINPUT_STATE *st) { return get_state(index, st, TRUE); }
 
 DWORD WINAPI XInputSetState(DWORD index, XINPUT_VIBRATION *v) {
+    static LONG64 last = -1;  // no pair yet
     if (index >= XUSER_MAX_COUNT || !v) return ERROR_BAD_ARGUMENTS;
     pad_state s;
     DWORD seq;
-    if (index != 0 || !pad_get(&s, &seq)) return ERROR_DEVICE_NOT_CONNECTED;
-    pad_rumble(v->wLeftMotorSpeed / 65535.0f, v->wRightMotorSpeed / 65535.0f);
+    BOOL on = index == 0 && pad_get(&s, &seq);
+    float low = v->wLeftMotorSpeed / 65535.0f, high = v->wRightMotorSpeed / 65535.0f;
+    // log = 2: what the game asks for, each time it changes (the game may call
+    // this every frame), and the motor levels that become. "motor report"
+    // lines from the rumble thread show what then went out.
+    LONG64 raw = (LONG64)((DWORD)v->wLeftMotorSpeed << 16 | v->wRightMotorSpeed);
+    if (index == 0 && pad_cfg.log >= 2 && InterlockedExchange64(&last, raw) != raw) {
+        uint8_t l, r;
+        pad_motor_levels(low, high, &l, &r);
+        pad_log("game rumble %5u %5u -> motors %3d %3d%s", v->wLeftMotorSpeed, v->wRightMotorSpeed, l, r,
+                on ? "" : " (no pad)");
+    }
+    if (!on) return ERROR_DEVICE_NOT_CONNECTED;
+    pad_rumble(low, high);
     return ERROR_SUCCESS;
 }
 
@@ -127,8 +140,7 @@ DWORD WINAPI XInputGetDSoundAudioDeviceGuids(DWORD index, GUID *render, GUID *ca
 }
 
 BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, void *reserved) {
+    (void)reserved;
     if (reason == DLL_PROCESS_ATTACH) DisableThreadLibraryCalls(inst);
-    // Threads are already gone at process exit; a plain unload can still write.
-    if (reason == DLL_PROCESS_DETACH && !reserved) pad_stop();
     return TRUE;
 }

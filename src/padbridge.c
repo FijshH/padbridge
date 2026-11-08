@@ -33,7 +33,7 @@
 
 #include "ds5.h"
 
-#define PB_VERSION "0.4.0"
+#define PB_VERSION "0.5.0"
 
 #define DYLD_INTERPOSE(replacement, replacee)                                              \
     __attribute__((used)) static struct {                                                  \
@@ -140,10 +140,12 @@ static void load_config(void) {
             continue;
         }
         int num = atoi(val);
+        // "mode" (xbox or dualsense) is not read here: it is about one game, and
+        // this library can't tell which game it is in. The launcher
+        // (scripts/padbridge-launch) leaves it out of Kingdom Come: Deliverance
+        // II in xbox mode, so the pad never shows up twice there, and keeps it
+        // for other games.
         if (!strcmp(key, "enabled")) cfg.enabled = num != 0;
-        // xbox: the game reads the pad through xinput9_1_0.dll (win/), so the
-        // DualSense must not appear as well. dualsense: this library's bridge.
-        else if (!strcmp(key, "mode")) cfg.enabled = strcmp(val, "xbox") != 0;
         else if (!strcmp(key, "log")) cfg.log = num;
         else if (!strcmp(key, "view")) cfg.view = parse_map(val);
         else if (!strcmp(key, "button3")) cfg.extra3 = parse_map(val);

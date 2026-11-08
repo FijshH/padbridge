@@ -31,7 +31,9 @@ as a PlayStation controller instead; it is kept and still works (see
 KCD2 finds Xbox pads through Microsoft **GameInput**. Wine's GameInput is a stub that fails, so the
 game falls back to an XInput device that only connects on a Steam Deck or with Steam Input active.
 Under Bridgeplay neither is true, so the pad Wine offers through XInput is never read. (Its
-PlayStation path does work, which is what the DualSense method uses.)
+PlayStation path does work, which is what the DualSense method uses.) And even a connected XInput
+pad gets no vibration in KCD2: the game's haptics only play on its "current" input device, which an
+XInput device never becomes.
 
 ## How it works
 
@@ -40,8 +42,8 @@ own:
 
 | DLL | What it does |
 |---|---|
-| `gameinput.dll` | `GameInputCreate` succeeds, and the device callback the game registers is told about one connected **Xbox 360** gamepad. For an Xbox 360 pad from GameInput, KCD2 creates a plain XInput device for user 0, without the Steam Deck/Steam Input condition. Nothing else of GameInput is used for it; the rest of the interface answers "not implemented". |
-| `xinput9_1_0.dll` | The game's XInput. User 0 is the 8BitDo, read straight from its raw HID device: a reader thread keeps the latest state, which `XInputGetState` hands over as an Xbox pad's. `XInputSetState` drives the 8BitDo's motors through the receiver's vendor report `81 11 04 08`. |
+| `gameinput.dll` | The game's GameInput. The device callback the game registers is told about one connected **Xbox One/Series** gamepad, and KCD2 gives it its own GameInput device, as on Windows: every frame it asks for the pad's reading (`GetCurrentReading`, `GetGamepadState`), the pad becomes the game's current input device as it is used, and the game's haptics (doors, hits, riding) arrive as `SetRumbleState`. Readings come from, and rumble goes to, `xinput9_1_0.dll`. The parts of GameInput the game doesn't use answer "not implemented", and the first call to each is logged. |
+| `xinput9_1_0.dll` | Owns the pad. The 8BitDo is read straight from its raw HID device: a reader thread keeps the latest state, which `XInputGetState` (user 0) hands over as an Xbox pad's, to the game and to `gameinput.dll`. `XInputSetState` drives the 8BitDo's motors through the receiver's vendor report `81 11 04 08`. |
 
 The raw HID device exists because Wine is told to pass the 8BitDo through
 (`HKLM\System\CurrentControlSet\Services\winebus`, `EnableHidraw = 2DC8:3016`). Its reports come from
@@ -128,11 +130,13 @@ The sticks' resting value, 127, is the Xbox centre, 0, with both ends kept; up i
 
 | Key | Default | Meaning |
 |---|---|---|
-| `mode` | `dualsense` | `xbox` or `dualsense`; set by `padbridge-mode`, which also installs or removes the DLLs |
+| `mode` | `dualsense` | `xbox` or `dualsense`; set by `padbridge-mode`, which also installs or removes the DLLs. In `xbox` mode the launch option leaves the DualSense library out of KCD2; other games still get it |
 | `rumble_strength` | `100` | Percent, 0-200 |
+| `rumble_gamma` | `0.6` | Response curve, 0.3-3: below 1 lifts weak rumble, `1` is linear (see [Rumble](#rumble)). The DualSense method reads it too, with `1.0` as its default |
+| `rumble_floor` | `0` | Lowest motor level for any nonzero rumble, 0-200 |
 | `swap_motors` | `0` | `1` swaps left and right |
 | `keep_alive` | `1` | Keep the pad connected to the game while it sleeps; `0` lets it disconnect |
-| `log` | `1` | `0` off, `1` events, `2` also every rumble change |
+| `log` | `1` | `0` off, `1` events, `2` also what the game does with the pad: its rumble as it asks for it (`game rumble (GameInput)`, then XInput's 0-65535 and the motor levels), each `motor report` sent, and for the first minute how often it reads the pad |
 
 The DualSense method has more; see [its settings](#dualsense-settings).
 
@@ -141,11 +145,27 @@ the DualSense library.
 
 ## Rumble
 
-Xbox rumble is written for motors like the 8BitDo's (ERM), so the game's levels go through as they
-are: XInput's 0-65535 becomes the motor's 0-255, times `rumble_strength`, and a nonzero request is
-never rounded to silence. Motor reports go out at most every 8 ms; a motor starting or jumping up by
-32 or more (a hit, a shot) goes out within 2 ms; a held level is resent before the receiver's 200 ms
-timeout.
+KCD2 sends an Xbox pad the same rumble strengths it sends a DualSense (0-1, through GameInput's
+`SetRumbleState`; padbridge passes them on as XInput's 0-65535). Strong effects
+(hits, falls) are near full strength, but many everyday ones (doors, menus) are written once for
+every pad at 4-10%: a door peaks at 5%, after a 0.4 s fade-in. A DualSense's voice coils play that;
+the 8BitDo's motors (ERM, like an Xbox pad's) are only felt from about level 4 of 255 and push with
+the square of their speed, so a linear 13 of 255 is barely there. The game's own Xbox 360 overrides
+lift such effects about threefold (10% to 30%) and leave strong ones alone, but doors have none.
+
+So the game's 0-1 goes through `rumble_gamma` (default 0.6) before it becomes the motor's 0-255:
+
+| Game asks | 5% (door) | 10% | 30% | 50% | 80% | 100% |
+|---|---|---|---|---|---|---|
+| Motor, `rumble_gamma = 0.6` | 42 | 64 | 124 | 168 | 223 | 255 |
+| Motor, `rumble_gamma = 1` (linear) | 13 | 26 | 77 | 128 | 204 | 255 |
+
+then times `rumble_strength`, then lifted onto `rumble_floor`-255; a nonzero request is never
+rounded to silence. Motor reports go out at most every 8 ms; a motor starting or jumping up by 32 or
+more (a hit, a shot) goes out within 2 ms; a held level is resent before the receiver's 200 ms
+timeout. With `log = 2` the log shows each change the game asks for and the motor levels it became.
+Xbox Series pads also have trigger motors, which KCD2 drives for some effects; the 8BitDo has none,
+so those values are only logged (`game rumble (GameInput) … triggers`).
 
 To feel the raw motor levels, with the game closed or open:
 
@@ -171,12 +191,14 @@ padbridge-rumble 4 16 32 64 128 255
 | Line | Meaning |
 |---|---|
 | `[… gameinput] … GameInputCreate` | Wine loaded the GameInput DLL. If missing, run `padbridge-mode xbox` with the game closed |
-| `game registered a device callback … announcing an Xbox 360 pad` | The game was told about the pad |
+| `game registered a device callback … announcing an Xbox pad` | The game was told about the pad |
 | `[… xinput] 8BitDo found` | The DLL has the pad. If it says `not found`, wake the pad; check D-input mode and the dongle |
-| `game called XInputGetState(0): connected` | The game is reading it |
+| `game called IGameInput::GetCurrentReading` | The game is reading it |
+| `game rumble (GameInput) …` | The game's vibration, as it asks for it |
 | `8BitDo gone (… asleep?)`, then `8BitDo back` | The pad slept and woke; the game kept it |
 
-`padbridge-mode status` shows the mode and whether the DLLs are in the game folder.
+`padbridge-mode status` shows the mode, whether the game folder has the current DLLs, and whether
+the prefix has the DLL overrides and raw HID on.
 
 **No rumble.** Try `padbridge-rumble 64` (the pad must be awake). If that's silent too, replug the
 dongle.
@@ -195,7 +217,7 @@ padbridge-mode dualsense
 
 It needs the launch option (Bridgeplay's launcher forwards `STEAM_DYLD_INSERT_LIBRARIES` to Wine, and
 the wrapper puts the library there). The same launch option works for other Bridgeplay games with
-PlayStation controller support.
+PlayStation controller support, in either mode: `mode = xbox` only keeps the library out of KCD2.
 
 Wine's macOS HID bus (`winebus.sys`, `bus_iohid.c`) learns a device from `IOHIDDeviceGetProperty`,
 reads it with `IOHIDDeviceRegisterInputReportCallback`, and writes it with
@@ -230,9 +252,9 @@ DualSense stays connected with the pad centred, and moves onto the pad's new int
 | `view` | `touchpad` | What View sends: `touchpad`, `create`, `mute`, `ps` or `none` |
 | `button3`, `button6` | `create`, `mute` | HID buttons 3 and 6, for 8BitDo pads that have them |
 | `rumble_max` | `180` | Soft ceiling for strong rumble, 1-255; `255` turns it off |
-| `rumble_floor` | `0` | Lowest motor level for any nonzero rumble, 0-200 |
+| `rumble_floor` | `0` | Lowest motor level for any nonzero rumble, 0-200 (shared with the Xbox method) |
 | `rumble_release_ms` | `30` | How long a falling level takes to fade out |
-| `rumble_gamma` | `1.0` | Response curve, 0.3-3: below 1 lifts weak rumble |
+| `rumble_gamma` | `1.0` | Response curve, 0.3-3: below 1 lifts weak rumble (shared; the Xbox method's default is `0.6`) |
 | `boost` | `1` | Input and rumble threads at user-interactive priority |
 | `winedebug` | | Wine debug channels for the game's Wine processes (e.g. `+xinput`), for diagnosis; output in Bridgeplay's `bridgeplay-wine.log` |
 

@@ -4,8 +4,18 @@
 # Bridgeplay's launcher inserts STEAM_DYLD_INSERT_LIBRARIES into the game's Wine
 # processes (it forwards that variable and drops most others), so the library
 # goes in front of whatever Steam put there, once.
+CONF="$HOME/.config/padbridge/padbridge.conf"
+APP="${SteamAppId:-${SteamGameId:-1771300}}"
+# The last "mode =" line, as padbridge-mode writes and reads it.
+MODE=$(sed -n 's/^[[:space:]]*mode[[:space:]]*=[[:space:]]*\([a-z]*\).*/\1/p' "$CONF" 2>/dev/null | tail -1)
+XBOX=0
+[ "$APP" = 1771300 ] && [ "$MODE" = xbox ] && XBOX=1
+
+# Kingdom Come: Deliverance II in xbox mode reads the pad through its DLLs, so
+# the DualSense library stays out of it (the pad would show up twice); every
+# other game, and this one in dualsense mode, gets it.
 LIB="$HOME/.local/lib/padbridge.dylib"
-if [ -f "$LIB" ]; then
+if [ $XBOX = 0 ] && [ -f "$LIB" ]; then
   case ":${STEAM_DYLD_INSERT_LIBRARIES:-}:" in
   *":$LIB:"*) ;;
   *)
@@ -15,13 +25,11 @@ if [ -f "$LIB" ]; then
   esac
 fi
 
-# Xbox mode for Kingdom Come: Deliverance II: two DLLs live in the game folder and
-# their settings in its Wine prefix. A game update, a Bridgeplay prefix rebuild or
-# a new padbridge build can undo or outdate them, so check (a few greps) and put
-# them back before the game starts. The repair itself takes about half a minute.
-CONF="$HOME/.config/padbridge/padbridge.conf"
-APP="${SteamAppId:-${SteamGameId:-1771300}}"
-if [ "$APP" = 1771300 ] && grep -q '^[[:space:]]*mode[[:space:]]*=[[:space:]]*xbox' "$CONF" 2>/dev/null; then
+# Xbox mode: two DLLs live in the game folder and their settings in its Wine
+# prefix. A game update, a Bridgeplay prefix rebuild or a new padbridge build
+# can undo or outdate them, so check (a few greps) and put them back before the
+# game starts. The repair itself takes about half a minute.
+if [ $XBOX = 1 ]; then
   STEAM="$HOME/Library/Application Support/Steam/steamapps"
   GAME_BIN="$STEAM/common/KingdomComeDeliverance2/Bin/Win64MasterMasterSteamPGO"
   PFX="$STEAM/compatdata/1771300/pfx"

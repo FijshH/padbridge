@@ -10,6 +10,7 @@
 
 #include <hidsdi.h>
 #include <hidpi.h>
+#include <math.h>
 #include <setupapi.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -18,7 +19,8 @@
 #include <wchar.h>
 #include <wctype.h>
 
-pad_config pad_cfg = {.log = 1, .keep_alive = 1, .strength = 100, .swap_motors = 0};
+// rumble_gamma 0.6: see level().
+pad_config pad_cfg = {.log = 1, .keep_alive = 1, .strength = 100, .swap_motors = 0, .gamma = 0.6, .floor = 0};
 
 // --- log and config ---
 
@@ -71,6 +73,11 @@ static void load_config(void) {
         else if (!strcmp(key, "keep_alive")) pad_cfg.keep_alive = num != 0;
         else if (!strcmp(key, "rumble_strength")) pad_cfg.strength = num < 0 ? 0 : num > 200 ? 200 : num;
         else if (!strcmp(key, "swap_motors")) pad_cfg.swap_motors = num != 0;
+        else if (!strcmp(key, "rumble_floor")) pad_cfg.floor = num < 0 ? 0 : num > 200 ? 200 : num;
+        else if (!strcmp(key, "rumble_gamma")) {
+            double g = strtod(val, NULL);
+            pad_cfg.gamma = g < 0.3 ? 0.3 : g > 3 ? 3 : g;
+        }
     }
     fclose(f);
 }
@@ -201,6 +208,7 @@ static DWORD WINAPI reader_thread(void *arg) {
     (void)arg;
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
     BOOL announced_missing = FALSE;
+    BOOL dud = FALSE;  // the last device failed before its first report
     for (;;) {
         DWORD in_len = 0, o_len = 0;
         wchar_t path[MAX_PATH] = L"";
@@ -208,12 +216,14 @@ static DWORD WINAPI reader_thread(void *arg) {
         if (rd == INVALID_HANDLE_VALUE) {
             if (!announced_missing) pad_log("8BitDo not found (asleep, or raw HID not enabled); looking every second");
             announced_missing = TRUE;
+            dud = FALSE;
             SetEvent(first_scan);
             Sleep(1000);
             continue;
         }
         announced_missing = FALSE;
         HANDLE wr = open_dev(path, GENERIC_READ | GENERIC_WRITE);
+        if (wr == INVALID_HANDLE_VALUE && !dud) pad_log("8BitDo motor handle failed: %lu (no rumble)", GetLastError());
         AcquireSRWLockExclusive(&write_lock);
         write_dev = wr;
         out_len = o_len;
@@ -225,19 +235,28 @@ static DWORD WINAPI reader_thread(void *arg) {
         ever_seen = TRUE;
         ReleaseSRWLockExclusive(&state_lock);
         SetEvent(first_scan);
-        pad_log("8BitDo %s (input %lu, output %lu bytes)", back ? "back" : "found", in_len, o_len);
+        if (!dud) pad_log("8BitDo %s (input %lu, output %lu bytes)", back ? "back" : "found", in_len, o_len);
         pad_rumble(-1, -1);  // replay whatever the game asked for meanwhile
 
         uint8_t buf[256];
         if (in_len > sizeof buf) in_len = sizeof buf;
+        DWORD reports = 0;
         for (;;) {
             DWORD got = 0;
             if (!ReadFile(rd, buf, in_len, &got, NULL)) break;
             parse(buf, got);
+            reports++;
         }
-        pad_log("8BitDo gone (error %lu, asleep?)%s", GetLastError(),
-                pad_cfg.keep_alive ? ": still connected to the game, centred" : "");
+        DWORD err = GetLastError();
+        if (!dud) pad_log("8BitDo gone (error %lu, asleep?)%s", err,
+                          pad_cfg.keep_alive ? ": still connected to the game, centred" : "");
         lose_device(rd);
+        // A device that fails at once (one still listed while it goes away, or
+        // one that refuses reads) would otherwise be found and lost again at
+        // full speed, at this thread's priority: wait as for a missing pad, and
+        // log it once.
+        dud = !reports;
+        if (dud) Sleep(1000);
     }
     return 0;
 }
@@ -274,12 +293,33 @@ static BOOL send_motors(uint8_t left, uint8_t right) {
     return ok;
 }
 
+// XInput level 0-1 to motor level 0-255: x^rumble_gamma, times rumble_strength,
+// then lifted onto rumble_floor..255.
+//
+// KCD2 drives XInput motors with min(|strength|, 1) * 65535, the same strength
+// its PlayStation path sends as strength * 255. Many everyday effects (doors,
+// menus) are written once for every pad at 4-10% (a door peaks at 0.05, a fast
+// one at 0.1, after a 0.4 s fade-in): a DualSense's voice coils play that, but
+// an ERM motor like the 8BitDo's is only felt from about level 4 and pushes
+// with the square of its speed, so 13-25 of 255 is barely there. Warhorse's own
+// Xbox 360 overrides in oldschool_haptics.xml lift such effects about threefold
+// (0.04 to 0.1, 0.1 to 0.3) and leave strong ones alone. The default gamma, 0.6,
+// does about that: 0.05 -> 42, 0.1 -> 64, 0.3 -> 124, 0.5 -> 168, 0.8 -> 223,
+// 1 -> 255; a fade-in is felt from its first few percent. 1 is linear.
 static uint8_t level(float v) {
-    float x = v * pad_cfg.strength / 100.0f;
-    if (x <= 0) return 0;
-    if (x >= 1) return 255;
-    int l = (int)(x * 255.0f + 0.5f);
-    return (uint8_t)(l < 1 ? 1 : l);  // a nonzero request never rounds to silence
+    if (v <= 0 || pad_cfg.strength <= 0) return 0;
+    double x = v >= 1 ? 1 : pow(v, pad_cfg.gamma);
+    x *= pad_cfg.strength / 100.0;
+    if (x > 1) x = 1;
+    double lo = pad_cfg.floor / 255.0;
+    x = lo + x * (1 - lo);
+    int l = (int)(x * 255.0 + 0.5);
+    return (uint8_t)(l < 1 ? 1 : l > 255 ? 255 : l);  // a nonzero request never rounds to silence
+}
+
+void pad_motor_levels(float low, float high, uint8_t *left, uint8_t *right) {
+    *left = level(pad_cfg.swap_motors ? high : low);
+    *right = level(pad_cfg.swap_motors ? low : high);
 }
 
 static DWORD WINAPI rumble_thread(void *arg) {
@@ -301,7 +341,8 @@ static DWORD WINAPI rumble_thread(void *arg) {
         ReleaseSRWLockShared(&write_lock);
         if (g != gen) gen = g, sent_l = sent_r = 0, sent_at = 0;  // a new device starts silent
 
-        uint8_t out_l = level(pad_cfg.swap_motors ? hi : lo), out_r = level(pad_cfg.swap_motors ? lo : hi);
+        uint8_t out_l, out_r;
+        pad_motor_levels(lo, hi, &out_l, &out_r);
         ULONGLONG now = now_ms();
         BOOL changed = out_l != sent_l || out_r != sent_r;
         BOOL refresh = (out_l || out_r) && now - sent_at >= MOTOR_REFRESH_MS;
@@ -310,7 +351,7 @@ static DWORD WINAPI rumble_thread(void *arg) {
         BOOL too_soon = now - sent_at < gap;
         if (have && (changed || refresh) && !too_soon) {
             if (send_motors(out_l, out_r)) {
-                if (changed && pad_cfg.log >= 2) pad_log("rumble %3d %3d", out_l, out_r);
+                if (changed && pad_cfg.log >= 2) pad_log("motor report %3d %3d", out_l, out_r);
                 sent_l = out_l, sent_r = out_r, sent_at = now, failures = 0;
             } else if (failures++ < 3) {
                 pad_log("motor report failed: %lu", GetLastError());
@@ -359,6 +400,12 @@ static BOOL CALLBACK start_once(INIT_ONCE *once, void *param, void **ctx) {
     load_config();
     open_log();
     pad_log("padbridge xinput %s loaded", PB_WIN_VERSION);
+    // The threads below run this DLL's code for the rest of the process, so it
+    // must never be unloaded under them (a LoadLibrary/FreeLibrary user would
+    // crash them). The game imports it, so this only changes that case.
+    HMODULE self;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                       (const wchar_t *)(void *)start_once, &self);
     first_scan = CreateEventW(NULL, TRUE, FALSE, NULL);
     HANDLE t = CreateThread(NULL, 0, reader_thread, NULL, 0, NULL);
     if (t) CloseHandle(t);
@@ -368,12 +415,12 @@ static BOOL CALLBACK start_once(INIT_ONCE *once, void *param, void **ctx) {
     return TRUE;
 }
 
+// Nothing stops the motors at exit: the game has its own stop-all, which sets
+// every user's rumble to zero, and the receiver stops a motor report's motors
+// after its 200 ms anyway (also when the game crashes). At process exit
+// Wine has already killed the threads, possibly inside a lock, so writing then
+// could hang the exit.
 void pad_start(void) {
     static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
     InitOnceExecuteOnce(&once, start_once, NULL, NULL);
-}
-
-// The game is going: stop the motors rather than leave them for the receiver's timeout.
-void pad_stop(void) {
-    if (write_dev != INVALID_HANDLE_VALUE) send_motors(0, 0);
 }
