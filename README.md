@@ -135,7 +135,7 @@ The sticks' resting value, 127, is the Xbox centre, 0, with both ends kept; up i
 | `rumble_gamma` | `0.6` | Response curve, 0.3-3: below 1 lifts weak rumble, `1` is linear (see [Rumble](#rumble)). The DualSense method reads it too, with `1.0` as its default |
 | `rumble_floor` | `0` | Lowest motor level for any nonzero rumble, 0-200 |
 | `swap_motors` | `0` | `1` swaps left and right |
-| `keep_alive` | `1` | Keep the pad connected to the game while it sleeps; `0` lets it disconnect |
+| `keep_alive` | `1` | Keep the pad connected to the game while it sleeps; `0` lets it disconnect from XInput. KCD2's GameInput pad stays connected either way, centred while the pad is away |
 | `log` | `1` | `0` off, `1` events, `2` also what the game does with the pad: its rumble as it asks for it (`game rumble (GameInput)`, then XInput's 0-65535 and the motor levels), each `motor report` sent, and for the first minute how often it reads the pad |
 
 The DualSense method has more; see [its settings](#dualsense-settings).
@@ -192,6 +192,7 @@ padbridge-rumble 4 16 32 64 128 255
 |---|---|
 | `[… gameinput] … GameInputCreate` | Wine loaded the GameInput DLL. If missing, run `padbridge-mode xbox` with the game closed |
 | `game registered a device callback … announcing an Xbox pad` | The game was told about the pad |
+| `xinput9_1_0.dll is not padbridge …` | Wine loaded its own XInput (the prefix lost its DLL override) or an older padbridge's: run `padbridge-mode xbox` with the game closed |
 | `[… xinput] 8BitDo found` | The DLL has the pad. If it says `not found`, wake the pad; check D-input mode and the dongle |
 | `game called IGameInput::GetCurrentReading` | The game is reading it |
 | `game rumble (GameInput) …` | The game's vibration, as it asks for it |

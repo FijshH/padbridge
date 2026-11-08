@@ -5,7 +5,7 @@
 #include <windows.h>
 #include <stdint.h>
 
-#define PB_WIN_VERSION "0.5.0"
+#define PB_WIN_VERSION "0.5.1"
 
 #define PAD_VID 0x2DC8
 #define PAD_PID 0x3016

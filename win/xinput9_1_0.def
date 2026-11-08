@@ -5,3 +5,4 @@ EXPORTS
     XInputGetState
     XInputSetState
     XInputGetStateEx @100 NONAME
+    padbridge_version

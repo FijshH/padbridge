@@ -69,14 +69,17 @@ static void load_config(void) {
         if (hash) *hash = 0;
         if (sscanf(line, " %63[a-z_0-9] = %127s", key, val) != 2) continue;
         int num = atoi(val);
-        if (!strcmp(key, "log")) pad_cfg.log = num;
+        if (!strcmp(key, "log")) pad_cfg.log = num < 0 ? 0 : num;  // as gameinput.dll reads it: below 1 is off
         else if (!strcmp(key, "keep_alive")) pad_cfg.keep_alive = num != 0;
         else if (!strcmp(key, "rumble_strength")) pad_cfg.strength = num < 0 ? 0 : num > 200 ? 200 : num;
         else if (!strcmp(key, "swap_motors")) pad_cfg.swap_motors = num != 0;
         else if (!strcmp(key, "rumble_floor")) pad_cfg.floor = num < 0 ? 0 : num > 200 ? 200 : num;
         else if (!strcmp(key, "rumble_gamma")) {
-            double g = strtod(val, NULL);
-            pad_cfg.gamma = g < 0.3 ? 0.3 : g > 3 ? 3 : g;
+            // Not a number ("0,6", "nan") keeps the default rather than becoming
+            // 0.3, the strongest lift.
+            char *end;
+            double g = strtod(val, &end);
+            if (end != val && !*end && g == g) pad_cfg.gamma = g < 0.3 ? 0.3 : g > 3 ? 3 : g;
         }
     }
     fclose(f);
@@ -198,6 +201,10 @@ static void lose_device(HANDLE rd) {
     present = FALSE;
     if (memcmp(&state, &centred, sizeof state)) state = centred, state_seq++;  // nothing held while away
     ReleaseSRWLockExclusive(&state_lock);
+    // With keep_alive off, XInputSetState refuses the game's rumble while the
+    // pad is away, so a game that stops its rumble meanwhile is never heard: the
+    // level from before must not be replayed when the pad comes back.
+    if (!pad_cfg.keep_alive) pad_rumble(0, 0);
 }
 
 // Set once the first search for the pad is done, so the game's first call

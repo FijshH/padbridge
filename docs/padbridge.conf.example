@@ -15,6 +15,7 @@ swap_motors = 0
 rumble_floor = 0          # lowest motor level for any nonzero rumble, 0-200
 
 # Keep the pad connected to the game while it sleeps, and carry on when it wakes
+# (Xbox method: 0 only affects XInput; KCD2's GameInput pad stays connected)
 keep_alive = 1
 
 # ~/Library/Logs/padbridge.log: 0 off, 1 events, 2 also every rumble change

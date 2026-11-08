@@ -28,7 +28,7 @@
 #include <string.h>
 #include <xinput.h>
 
-#define PB_WIN_VERSION "0.5.0"
+#define PB_WIN_VERSION "0.5.1"
 
 #define E_NOTFOUND_ HRESULT_FROM_WIN32(ERROR_NOT_FOUND)
 #define GAMEINPUT_E_READING_NOT_FOUND ((HRESULT)0x838A0003)
@@ -189,7 +189,21 @@ static BOOL CALLBACK find_xinput(INIT_ONCE *once, void *param, void **ctx) {
         xinput_get_state = (xinput_get_state_fn)(void *)GetProcAddress(x, "XInputGetState");
         xinput_set_state = (xinput_set_state_fn)(void *)GetProcAddress(x, "XInputSetState");
     }
-    if (!xinput_get_state || !xinput_set_state) gi_log("padbridge's xinput9_1_0.dll not found: no pad");
+    if (!xinput_get_state || !xinput_set_state) {
+        gi_log("padbridge's xinput9_1_0.dll not found: no pad");
+        return TRUE;
+    }
+    // If the prefix lacks the DLL override for xinput9_1_0, Wine loads its own
+    // in place of padbridge's (under padbridge's file name, so the path tells
+    // nothing). Wine's has no 8BitDo and the pad would just never move, so say
+    // so; and a different padbridge version means a partial install.
+    typedef const char *(WINAPI *version_fn)(void);
+    version_fn version = (version_fn)(void *)GetProcAddress(x, "padbridge_version");
+    if (!version)
+        gi_log("xinput9_1_0.dll is not padbridge %s: Wine's own (its DLL override is missing; no pad) or an older "
+               "padbridge's; run padbridge-mode xbox", PB_WIN_VERSION);
+    else if (strcmp(version(), PB_WIN_VERSION))
+        gi_log("xinput9_1_0.dll is padbridge %s, this is %s: run padbridge-mode xbox", version(), PB_WIN_VERSION);
     return TRUE;
 }
 
@@ -352,12 +366,17 @@ static void reading_stats(void) {
            InterlockedExchange(&gamepad_calls, 0), last_buttons);
 }
 
-// The pad as a gamepad reading, from padbridge's XInput.
+// The pad as a gamepad reading, from padbridge's XInput. When XInput has no
+// pad (none found yet, or it went away with keep_alive = 0), the reading is a
+// centred pad with nothing pressed, not a failure: on a failed
+// GetCurrentReading KCD2 skips its update and keeps every button and axis as
+// it last saw them, so a stick held as the dongle was pulled would stay held.
+// The announced pad stays connected to the game either way.
 static HRESULT current_reading(reading **out) {
     XINPUT_STATE st;
     if (!have_xinput() || xinput_get_state(0, &st) != ERROR_SUCCESS) {
         InterlockedIncrement(&readings_failed);
-        return GAMEINPUT_E_READING_NOT_FOUND;
+        memset(&st, 0, sizeof st);
     }
     reading *r = HeapAlloc(GetProcessHeap(), 0, sizeof *r);
     if (!r) return E_OUTOFMEMORY;

@@ -139,6 +139,9 @@ DWORD WINAPI XInputGetDSoundAudioDeviceGuids(DWORD index, GUID *render, GUID *ca
     return ERROR_SUCCESS;
 }
 
+// Not XInput: tells gameinput.dll this is padbridge's XInput, and which build.
+const char *WINAPI padbridge_version(void) { return PB_WIN_VERSION; }
+
 BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, void *reserved) {
     (void)reserved;
     if (reason == DLL_PROCESS_ATTACH) DisableThreadLibraryCalls(inst);
