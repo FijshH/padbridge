@@ -14,4 +14,27 @@ if [ -f "$LIB" ]; then
     ;;
   esac
 fi
+
+# Xbox mode for Kingdom Come: Deliverance II: two DLLs live in the game folder and
+# their settings in its Wine prefix. A game update, a Bridgeplay prefix rebuild or
+# a new padbridge build can undo or outdate them, so check (a few greps) and put
+# them back before the game starts. The repair itself takes about half a minute.
+CONF="$HOME/.config/padbridge/padbridge.conf"
+APP="${SteamAppId:-${SteamGameId:-1771300}}"
+if [ "$APP" = 1771300 ] && grep -q '^[[:space:]]*mode[[:space:]]*=[[:space:]]*xbox' "$CONF" 2>/dev/null; then
+  STEAM="$HOME/Library/Application Support/Steam/steamapps"
+  GAME_BIN="$STEAM/common/KingdomComeDeliverance2/Bin/Win64MasterMasterSteamPGO"
+  PFX="$STEAM/compatdata/1771300/pfx"
+  ok=1
+  for d in xinput9_1_0 gameinput; do
+    cmp -s "$HOME/.local/lib/padbridge/$d.dll" "$GAME_BIN/$d.dll" || ok=0
+    grep -q "^\"$d\"=\"native,builtin\"" "$PFX/user.reg" 2>/dev/null || ok=0
+  done
+  grep -q '"EnableHidraw"=.*2DC8:3016' "$PFX/system.reg" 2>/dev/null || ok=0
+  if [ $ok = 0 ]; then
+    echo "$(date +%H:%M:%S) [padbridge-launch] Xbox mode setup missing or outdated, repairing" \
+      >> "$HOME/Library/Logs/padbridge.log"
+    "$HOME/.local/bin/padbridge-mode" xbox >> "$HOME/Library/Logs/padbridge.log" 2>&1 || true
+  fi
+fi
 exec "$@"

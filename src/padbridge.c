@@ -33,7 +33,7 @@
 
 #include "ds5.h"
 
-#define PB_VERSION "0.3.0"
+#define PB_VERSION "0.4.0"
 
 #define DYLD_INTERPOSE(replacement, replacee)                                              \
     __attribute__((used)) static struct {                                                  \
@@ -132,8 +132,18 @@ static void load_config(void) {
         char *hash = strchr(line, '#');
         if (hash) *hash = 0;
         if (sscanf(line, " %63[a-z_0-9] = %127s", key, val) != 2) continue;
+        // Wine debug channels for every Wine process of the game, for diagnosis
+        // (Bridgeplay's launcher drops WINEDEBUG). Output: the launcher's
+        // bridgeplay-wine.log. Set here, before Wine reads it.
+        if (!strcmp(key, "winedebug")) {
+            setenv("WINEDEBUG", val, 1);
+            continue;
+        }
         int num = atoi(val);
         if (!strcmp(key, "enabled")) cfg.enabled = num != 0;
+        // xbox: the game reads the pad through xinput9_1_0.dll (win/), so the
+        // DualSense must not appear as well. dualsense: this library's bridge.
+        else if (!strcmp(key, "mode")) cfg.enabled = strcmp(val, "xbox") != 0;
         else if (!strcmp(key, "log")) cfg.log = num;
         else if (!strcmp(key, "view")) cfg.view = parse_map(val);
         else if (!strcmp(key, "button3")) cfg.extra3 = parse_map(val);

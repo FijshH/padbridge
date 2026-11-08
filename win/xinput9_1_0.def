@@ -1,0 +1,7 @@
+LIBRARY xinput9_1_0.dll
+EXPORTS
+    XInputGetCapabilities
+    XInputGetDSoundAudioDeviceGuids
+    XInputGetState
+    XInputSetState
+    XInputGetStateEx @100 NONAME

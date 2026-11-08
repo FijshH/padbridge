@@ -1,0 +1,5 @@
+LIBRARY gameinput.dll
+EXPORTS
+    GameInputCreate @1
+    DllCanUnloadNow PRIVATE
+    DllGetClassObject PRIVATE

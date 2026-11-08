@@ -1,27 +1,33 @@
 # ~/.config/padbridge/padbridge.conf
 # Read when the game starts. Every key is optional; these are the defaults.
 
-enabled = 1
+# Method: xbox or dualsense. Set it with `padbridge-mode xbox|dualsense`, which
+# also installs or removes the Xbox method's DLLs.
+mode = dualsense
 
+# Rumble (both methods)
+rumble_strength = 100     # percent, 0-200
+swap_motors = 0
+
+# Keep the pad connected to the game while it sleeps, and carry on when it wakes
+keep_alive = 1
+
+# ~/Library/Logs/padbridge.log: 0 off, 1 events, 2 every input and rumble change
+log = 1
+
+# --- DualSense method only ---
+
+enabled = 1
 # What View sends: touchpad, create, mute, ps or none
 view = touchpad
 # HID buttons 3 and 6, for 8BitDo pads that have them
 button3 = create
 button6 = mute
-
-# Rumble
-rumble_strength = 100     # percent, 0-200
 rumble_max = 180          # soft ceiling for strong rumble, 1-255 (255: none)
 rumble_floor = 0          # lowest motor level for any nonzero rumble, 0-200
 rumble_release_ms = 30    # fade-out time for falling levels
-swap_motors = 0
 rumble_gamma = 1.0        # response curve, 0.3-3: below 1 lifts weak rumble (0.7, 0.5)
-
-# Keep the DualSense connected while the pad sleeps, and carry on when it wakes
-keep_alive = 1
-
 # Run the input and rumble threads at user-interactive priority
 boost = 1
-
-# ~/Library/Logs/padbridge.log: 0 off, 1 events, 2 every input and rumble change
-log = 1
+# Wine debug channels for the game's Wine processes, for diagnosis (e.g. +xinput)
+# winedebug =
