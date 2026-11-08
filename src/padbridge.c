@@ -16,6 +16,9 @@
 #include <IOKit/hid/IOHIDManager.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <mach/mach.h>
+#include <mach/mach_time.h>
+#include <mach/thread_policy.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdarg.h>
@@ -30,7 +33,7 @@
 
 #include "ds5.h"
 
-#define PB_VERSION "0.2.0"
+#define PB_VERSION "0.3.0"
 
 #define DYLD_INTERPOSE(replacement, replacee)                                              \
     __attribute__((used)) static struct {                                                  \
@@ -54,7 +57,9 @@ static struct {
     int release_ms;      // how long a falling level takes to fade out
     int swap_motors;
     int keep_alive;      // keep the DualSense while the pad sleeps
-} cfg = {1, 1, MAP_TOUCHPAD, MAP_CREATE, MAP_MUTE, 100, 180, 0, 30, 0, 1};
+    int boost;           // run the input and rumble threads at interactive priority
+    double gamma;        // rumble response curve: 1 linear, below 1 lifts weak rumble
+} cfg = {1, 1, MAP_TOUCHPAD, MAP_CREATE, MAP_MUTE, 100, 180, 0, 30, 0, 1, 1, 1.0};
 
 static int pb_log_fd = -1;
 static long pb_log_tz;  // seconds east of UTC, fixed at load: no localtime_r per line
@@ -139,11 +144,28 @@ static void load_config(void) {
         else if (!strcmp(key, "rumble_release_ms")) cfg.release_ms = num < 0 ? 0 : num > 500 ? 500 : num;
         else if (!strcmp(key, "swap_motors")) cfg.swap_motors = num != 0;
         else if (!strcmp(key, "keep_alive")) cfg.keep_alive = num != 0;
+        else if (!strcmp(key, "boost")) cfg.boost = num != 0;
+        else if (!strcmp(key, "rumble_gamma")) {
+            double g = strtod(val, NULL);
+            cfg.gamma = g < 0.3 ? 0.3 : g > 3 ? 3 : g;
+        }
     }
     fclose(f);
 }
 
 static uint64_t now_ns(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
+
+// CLOCK_UPTIME_RAW is mach_absolute_time in nanoseconds.
+static mach_timebase_info_data_t timebase;
+static uint64_t ns_to_abs(uint64_t ns) { return ns * timebase.denom / timebase.numer; }
+
+// The calling thread at user-interactive QoS: the scheduler then runs it ahead
+// of the game's own busy threads and keeps it off the efficiency cores.
+static void boost_self(const char *what) {
+    if (!cfg.boost) return;
+    int r = pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    if (r || cfg.log >= 2) pb_log("%s thread boost: %s", what, r ? strerror(r) : "ok");
+}
 
 #pragma mark - devices
 
@@ -176,8 +198,8 @@ typedef struct pad {
     uint64_t started_ns, last_emit_ns;
     CFRunLoopRef loop;
     CFStringRef loop_mode;
-    CFRunLoopTimerRef pump;        // loop and these under pump_mu
-    CFRunLoopSourceRef pump_src;
+    CFRunLoopSourceRef pump_src;   // loop and this under pump_mu
+    _Atomic uint64_t repeat_due;   // when the pump next repeats the last state
     // rumble, set by the game: 0-255, and its motor power cut in 12.5% steps, 0-7
     uint8_t want_left, want_right, power_cut;
     struct pad *next;
@@ -248,6 +270,9 @@ static pad *pad_for(IOHIDDeviceRef dev, int create) {
 }
 
 #pragma mark - input: 8BitDo report to DualSense report
+
+#define REPEAT_NS 4000000ull        // a DualSense's 250 Hz input stream
+#define REPEAT_GRACE_NS 1000000ull  // extra wait for the first repeat after a real report
 
 static inline int btn(const uint8_t *in, int n) { return ((in[1] | in[2] << 8) >> (n - 1)) & 1; }
 
@@ -334,6 +359,9 @@ static void emit(pad *p, IOReturn result) {
     uint8_t *buf = atomic_load_explicit(&p->wine_buf, memory_order_relaxed);
     CFIndex len = atomic_load_explicit(&p->wine_len, memory_order_relaxed);
     if (!cb || !buf || len < DS5_INPUT_LEN) return;
+    // Wine's bus thread also runs Wine's side of the report's trip to the game.
+    static __thread int boosted;
+    if (!boosted) boosted = 1, boost_self("input");
     build_ds5(p, buf);
     p->last_emit_ns = now_ns();
     cb(ctx, result, p->dev, kIOHIDReportTypeInput, 0x01, buf, DS5_INPUT_LEN);
@@ -361,10 +389,10 @@ static void on_real_report(void *ctx, IOReturn result, void *sender, IOHIDReport
     else return;
     p->have_in = 1;
     emit(p, result);
-    // The next repeat is due a full period after this report, not sooner.
-    pthread_mutex_lock(&pump_mu);
-    if (p->pump) CFRunLoopTimerSetNextFireDate(p->pump, CFAbsoluteTimeGetCurrent() + 0.004);
-    pthread_mutex_unlock(&pump_mu);
+    // The 8BitDo reports every 4 ms while something moves. Repeating on the same
+    // 4 ms grid would race its next report and slip a stale copy in just ahead
+    // of it, so the first repeat waits a little longer.
+    atomic_store_explicit(&p->repeat_due, now_ns() + REPEAT_NS + REPEAT_GRACE_NS, memory_order_relaxed);
     log_input(p);
 }
 
@@ -373,43 +401,94 @@ static void on_real_report(void *ctx, IOReturn result, void *sender, IOHIDReport
 // repeat the last state between its reports.
 //
 // Wine's bus thread runs its run loop with "return after a source is handled"
-// and only then hands queued reports on; a timer firing doesn't count, so a
-// timer alone left the repeats queued for up to 10 s. The timer signals a source
-// on the same run loop instead, and the source emits.
+// and only then hands queued reports on, so the repeat is a run loop source on
+// that loop, which the pump thread signals. The pump thread is a real-time
+// thread, like an audio thread: a run loop timer drifted 3-5 ms with the Mac
+// idle and up to 9 ms with every core busy, where a DualSense keeps 4 ms.
 static void on_pump_perform(void *ctx) {
     pad *p = ctx;
-    if (now_ns() - p->last_emit_ns >= 2000000ull) emit(p, kIOReturnSuccess);
+    // A real report may have gone out since the signal.
+    if (now_ns() - p->last_emit_ns >= REPEAT_NS / 2) emit(p, kIOReturnSuccess);
 }
 
-// ctx is the source, retained by the timer, so this needs no lock.
-static void on_pump(CFRunLoopTimerRef t, void *ctx) {
-    (void)t;
-    CFRunLoopSourceSignal((CFRunLoopSourceRef)ctx);
-    CFRunLoopWakeUp(CFRunLoopGetCurrent());
+static pthread_cond_t pump_cv = PTHREAD_COND_INITIALIZER;
+static pad *pumping[8];  // pads with a pump, under pump_mu
+static int npumping;
+
+static void make_realtime(uint64_t period_ns) {
+    thread_time_constraint_policy_data_t pol = {
+        .period = (uint32_t)ns_to_abs(period_ns),
+        .computation = (uint32_t)ns_to_abs(100000),  // it only signals and sleeps
+        .constraint = (uint32_t)ns_to_abs(500000),
+        .preemptible = 1,
+    };
+    kern_return_t r = thread_policy_set(pthread_mach_thread_np(pthread_self()), THREAD_TIME_CONSTRAINT_POLICY,
+                                        (thread_policy_t)&pol, THREAD_TIME_CONSTRAINT_POLICY_COUNT);
+    if (r != KERN_SUCCESS) {
+        pb_log("pump thread: no real-time policy (%d)", r);
+        boost_self("pump");
+    }
+}
+
+static void *pump_thread(void *arg) {
+    (void)arg;
+    pthread_setname_np("padbridge pump");
+    make_realtime(REPEAT_NS);
+    pthread_mutex_lock(&pump_mu);
+    for (;;) {
+        if (!npumping) {
+            pthread_cond_wait(&pump_cv, &pump_mu);
+            continue;
+        }
+        uint64_t now = now_ns(), wake = now + REPEAT_NS;
+        for (int i = 0; i < npumping; i++) {
+            pad *p = pumping[i];
+            uint64_t due = atomic_load_explicit(&p->repeat_due, memory_order_relaxed);
+            if (due <= now + 50000) {  // within 50 us: close enough
+                CFRunLoopSourceSignal(p->pump_src);
+                CFRunLoopWakeUp(p->loop);
+                // Keep the 4 ms grid, unless Wine fell a whole period behind.
+                uint64_t next = due + REPEAT_NS > now ? due + REPEAT_NS : now + REPEAT_NS;
+                // A real report that lands now sets its own, later, due time.
+                if (!atomic_compare_exchange_strong(&p->repeat_due, &due, next))
+                    next = atomic_load_explicit(&p->repeat_due, memory_order_relaxed);
+                due = next;
+            }
+            if (due < wake) wake = due;
+        }
+        pthread_mutex_unlock(&pump_mu);
+        mach_wait_until(ns_to_abs(wake));
+        pthread_mutex_lock(&pump_mu);
+    }
+    return NULL;
+}
+
+static void pump_thread_start(void) {
+    pthread_t th;
+    if (pthread_create(&th, NULL, pump_thread, NULL) == 0) pthread_detach(th);
 }
 
 // Started and stopped from Wine's start/stop thread as well as its bus thread.
 static void pump_start(pad *p) {
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, pump_thread_start);
     pthread_mutex_lock(&pump_mu);
-    if (!p->pump && p->loop) {
+    if (!p->pump_src && p->loop && npumping < (int)(sizeof pumping / sizeof *pumping)) {
         CFStringRef mode = p->loop_mode ? p->loop_mode : kCFRunLoopDefaultMode;
         CFRunLoopSourceContext sc = {.info = p, .perform = on_pump_perform};
         p->pump_src = CFRunLoopSourceCreate(NULL, 0, &sc);
         CFRunLoopAddSource(p->loop, p->pump_src, mode);
-        CFRunLoopTimerContext tc = {0, (void *)p->pump_src, CFRetain, CFRelease, NULL};
-        p->pump = CFRunLoopTimerCreate(NULL, CFAbsoluteTimeGetCurrent() + 0.004, 0.004, 0, 0, on_pump, &tc);
-        CFRunLoopAddTimer(p->loop, p->pump, mode);
+        atomic_store(&p->repeat_due, now_ns() + REPEAT_NS);
+        pumping[npumping++] = p;
+        pthread_cond_signal(&pump_cv);
     }
     pthread_mutex_unlock(&pump_mu);
 }
 
 static void pump_stop(pad *p) {
     pthread_mutex_lock(&pump_mu);
-    if (p->pump) {
-        CFRunLoopTimerInvalidate(p->pump);
-        CFRelease(p->pump);
-        p->pump = NULL;
-    }
+    for (int i = 0; i < npumping; i++)
+        if (pumping[i] == p) pumping[i] = pumping[--npumping];
     if (p->pump_src) {
         CFRunLoopSourceInvalidate(p->pump_src);
         CFRelease(p->pump_src);
@@ -439,9 +518,15 @@ static int send_motors(IOHIDDeviceRef dev, uint8_t left, uint8_t right) {
 // through as they are. Near full power they get harsh, so strong levels bend
 // smoothly towards rumble_max (tanh: linear at the bottom, flat at the top)
 // instead of clipping.
+//
+// rumble_gamma below 1 lifts weak levels: a DualSense's voice coils shake in
+// proportion to the level, an ERM motor's force grows with the square of its
+// speed, so 0.5 would match force for force.
 static double shape(uint8_t v, int cut) {
     if (!v) return 0;
-    double x = v / 255.0 * (8 - cut) / 8.0 * cfg.strength / 100.0;
+    double x = v / 255.0 * (8 - cut) / 8.0;
+    if (cfg.gamma != 1.0) x = pow(x, cfg.gamma);
+    x *= cfg.strength / 100.0;
     if (cfg.max < 255) {
         double m = cfg.max / 255.0;
         x = m * tanh(x / m);
@@ -451,10 +536,17 @@ static double shape(uint8_t v, int cut) {
     return lo + x * (1 - lo);
 }
 
+#define MOTOR_GAP_NS 8000000ull      // least time between motor reports
+#define MOTOR_KICK_GAP_NS 2000000ull // the same for a motor starting or jumping up
+#define MOTOR_REFRESH_NS 60000000ull // a held level is resent this often (it lasts 200 ms)
+
 static void *rumble_thread(void *arg) {
     (void)arg;
+    pthread_setname_np("padbridge rumble");
+    boost_self("rumble");
     double cur_l = 0, cur_r = 0;
     uint8_t sent_l = 0, sent_r = 0;
+    IOHIDDeviceRef sent_dev = NULL;  // the interface sent_l/r went to (retained)
     uint64_t sent_at = 0, last = 0;
     int failures = 0, fading = 0;
     pthread_mutex_lock(&rumble_mu);
@@ -468,6 +560,14 @@ static void *rumble_thread(void *arg) {
         if (dev) CFRetain(dev);
         pthread_mutex_unlock(&rumble_mu);
 
+        // A new interface (the pad woke up) starts with its motors off.
+        if (dev && dev != sent_dev) {
+            if (sent_dev) CFRelease(sent_dev);
+            sent_dev = (IOHIDDeviceRef)CFRetain(dev);
+            sent_l = sent_r = 0;
+            sent_at = 0;
+        }
+
         // Rises land at once. Falls fade over release_ms: an ERM motor coasts
         // anyway, and a short fade keeps quick pulses from chattering. The fade
         // goes by the clock, not by wakes (game reports wake this too), and
@@ -480,10 +580,13 @@ static void *rumble_thread(void *arg) {
         cur_r = want_r >= cur_r ? want_r : fmax(want_r, cur_r - step);
         uint8_t out_l = (uint8_t)lrint(cur_l * 255), out_r = (uint8_t)lrint(cur_r * 255);
         int changed = out_l != sent_l || out_r != sent_r;
-        int refresh = (out_l || out_r) && now - sent_at >= 60000000ull;
+        int refresh = (out_l || out_r) && now - sent_at >= MOTOR_REFRESH_NS;
         // Games update rumble at up to 250 Hz. One motor report per 8 ms is as
         // fast as the motors follow, and keeps the 2.4 GHz link free for input.
-        int too_soon = now - sent_at < 8000000ull;
+        // A motor starting, or a big jump up (a hit, a shot), goes out at once.
+        int kick = (out_l && !sent_l) || (out_r && !sent_r) || out_l >= sent_l + 32 || out_r >= sent_r + 32;
+        uint64_t gap = kick ? MOTOR_KICK_GAP_NS : MOTOR_GAP_NS;
+        int too_soon = now - sent_at < gap;
         if (dev && (changed || refresh) && !too_soon) {
             IOReturn r = send_motors(dev, out_l, out_r);
             if (r == kIOReturnSuccess) {
@@ -502,9 +605,10 @@ static void *rumble_thread(void *arg) {
         if (!rumble_dirty || pending) {
             struct timespec ts;
             clock_gettime(CLOCK_REALTIME, &ts);
-            uint64_t wait_ns = pending ? 8000000ull - (now - sent_at)
-                               : fading ? 8000000ull
-                               : (out_l || out_r) ? 60000000ull : 0;
+            uint64_t wait_ns = pending ? gap - (now - sent_at)
+                               : fading ? MOTOR_GAP_NS
+                               : (out_l || out_r) ? MOTOR_REFRESH_NS - (now - sent_at < MOTOR_REFRESH_NS ? now - sent_at : 0)
+                               : 0;
             if (wait_ns) {
                 ts.tv_nsec += wait_ns % 1000000000ull;
                 ts.tv_sec += wait_ns / 1000000000ull + ts.tv_nsec / 1000000000;
@@ -684,9 +788,12 @@ static IOReturn pb_IOHIDDeviceClose(IOHIDDeviceRef dev, IOOptionBits options) {
         atomic_store(&p->wine_cb, NULL);
         pump_stop(p);
         pthread_mutex_lock(&rumble_mu);
-        if (rumble_pad == p) rumble_pad = NULL;
+        int rumbling = rumble_pad == p;
+        if (rumbling) rumble_pad = NULL;
         pthread_mutex_unlock(&rumble_mu);
-        if (!atomic_load(&p->asleep)) send_motors(p->live, 0, 0);
+        // Only the pad the game rumbles: another ref to the same 8BitDo (SDL's,
+        // closed at startup) would cut the game's rumble short.
+        if (rumbling && !atomic_load(&p->asleep)) send_motors(p->live, 0, 0);
     }
     return IOHIDDeviceClose(dev, options);
 }
@@ -756,6 +863,9 @@ static int rebind(pad *p, IOHIDDeviceRef dev) {
     IOHIDDeviceRef old = p->live;
     p->live = (IOHIDDeviceRef)CFRetain(dev);
     atomic_store(&p->asleep, 0);
+    // The game may have asked for rumble while the pad slept: play it now.
+    rumble_dirty = 1;
+    pthread_cond_signal(&rumble_cv);
     pthread_mutex_unlock(&rumble_mu);
     // Wine's own ref stays: Wine still calls with it. One of ours goes.
     if (old != p->dev) {
@@ -819,6 +929,7 @@ __attribute__((destructor)) static void pb_fini(void) {
 
 __attribute__((constructor)) static void pb_init(void) {
     load_config();
+    mach_timebase_info(&timebase);
     if (cfg.log) {
         time_t t = time(NULL);
         struct tm tm;

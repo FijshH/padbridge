@@ -43,7 +43,11 @@ reads it with `IOHIDDeviceRegisterInputReportCallback`, and writes it with
 | output report 02 (rumble, lightbar) | rumble, scaled by the game's motor power setting, becomes the 8BitDo's vendor motor report `81 11 04 08`; the rest is accepted and ignored |
 
 Wine's HID thread only hands reports on when its run loop has handled a source, so the 250 Hz
-repeat is a run loop source that a timer signals; a bare timer left repeats queued for up to 10 s.
+repeat is a run loop source, signalled by a small real-time thread (the kind audio uses). A run loop
+timer drifted between 3 and 5 ms even on an idle Mac; the thread keeps 4.0 ms ± 0.1, and the first
+repeat after a real report waits 5 ms so it never slips a stale copy in just ahead of the pad's next
+report. Wine's HID thread and the rumble thread run at user-interactive priority, ahead of the game's
+own busy threads (`boost`).
 
 **Sleep.** After a few idle minutes the pad sleeps and the receiver swaps its gamepad interface for a
 vendor "IDLE" one (same IDs). padbridge leaves the IDLE interface alone and, by default
@@ -125,7 +129,9 @@ untouched, the pad as level and still, and the battery as wired and full.
 | `rumble_floor` | `0` | Lowest motor level for any nonzero rumble, 0-200 |
 | `rumble_release_ms` | `30` | How long a falling level takes to fade out |
 | `swap_motors` | `0` | `1` swaps left and right |
+| `rumble_gamma` | `1.0` | Rumble response curve, 0.3-3: below 1 lifts weak rumble (see [Tuning rumble](#tuning-rumble)) |
 | `keep_alive` | `1` | Keep the DualSense while the pad sleeps (see [How it works](#how-it-works)); `0` lets it disconnect |
+| `boost` | `1` | Run the input and rumble threads at user-interactive priority; `0` leaves them as Wine made them |
 | `log` | `1` | `0` off, `1` events, `2` every input and rumble change |
 
 The log is `~/Library/Logs/padbridge.log`. Past 8 MB it moves to `padbridge.log.1` when the game
@@ -144,8 +150,16 @@ toward `rumble_max` (a `tanh` curve) instead of clipping:
 | Motor gets (default) | 4 | 16 | 61 | 110 | 142 | 160 |
 
 Rises land at once; a fall from full power fades out over `rumble_release_ms`, by the clock. The
-game's lightbar reports leave the motors as they are. Motor reports go out at most every 8 ms and
-are refreshed before the receiver's 200 ms timeout while a level is held.
+game's lightbar reports leave the motors as they are. Motor reports go out at most every 8 ms, except
+that a motor starting or jumping up by 32 or more (a hit, a shot) goes out within 2 ms, and they are
+refreshed before the receiver's 200 ms timeout while a level is held. When the pad wakes from sleep,
+whatever the game is asking for plays at once.
+
+KCD2 mostly asks for gentle levels, 1 to 25 of 255, which a DualSense's voice coils play as a clear
+buzz. An ERM motor like the 8BitDo's pushes with the square of its speed, so the same numbers feel
+weaker. If everyday rumble (riding, footsteps, hits) feels faint, lower `rumble_gamma`: `0.7` lifts
+10 to 26 and 25 to 50, and `0.5` to about 50 and 75. `padbridge-rumble 10 26 50 80` lets you
+feel those levels first.
 
 To feel the raw motor levels, with the game closed or open:
 
