@@ -12,6 +12,7 @@ as a PlayStation controller instead; it is kept and still works (see
 - [Is this your problem?](#is-this-your-problem)
 - [How it works](#how-it-works)
 - [Install](#install)
+- [Turning it off for a while](#turning-it-off-for-a-while)
 - [Button mapping](#button-mapping)
 - [Settings](#settings)
 - [Rumble](#rumble)
@@ -108,6 +109,25 @@ The Xbox method works without it, but with it every launch checks the setup and 
 
 **5. Play.** The game's control prompts switch to Xbox buttons once you touch the pad.
 
+## Turning it off for a while
+
+With the game closed:
+
+```bash
+padbridge-mode off
+```
+
+padbridge then does nothing in any game: the DLLs and their Wine settings come out of the game's
+prefix, and the launch option starts games untouched. Leave the launch option in place. To bring it
+back as it was:
+
+```bash
+padbridge-mode on
+```
+
+`on` returns to the method you used before `off` (Xbox if none). `padbridge-mode status` shows
+which state you're in.
+
 ## Button mapping
 
 | 8BitDo | Xbox |
@@ -130,10 +150,14 @@ The sticks' resting value, 127, is the Xbox centre, 0, with both ends kept; up i
 
 | Key | Default | Meaning |
 |---|---|---|
-| `mode` | `dualsense` | `xbox` or `dualsense`; set by `padbridge-mode`, which also installs or removes the DLLs. In `xbox` mode the launch option leaves the DualSense library out of KCD2; other games still get it |
+| `mode` | `dualsense` | `xbox`, `dualsense` or `off`; set by `padbridge-mode`, which also installs or removes the DLLs. In `xbox` mode the launch option leaves the DualSense library out of KCD2; other games still get it. In `off` mode it adds nothing to any game |
 | `rumble_strength` | `100` | Percent, 0-200 |
-| `rumble_gamma` | `0.6` | Response curve, 0.3-3: below 1 lifts weak rumble, `1` is linear (see [Rumble](#rumble)). The DualSense method reads it too, with `1.0` as its default |
-| `rumble_floor` | `0` | Lowest motor level for any nonzero rumble, 0-200 |
+| `rumble_gamma` | `0.58` | Response curve, 0.3-3: below 1 lifts weak rumble, `1` is linear (see [Rumble](#rumble)). The DualSense method reads it too, with `1.0` as its default |
+| `rumble_floor` | `20` | Lowest sustained motor level for nonzero rumble, 0-200 (DualSense default: `0`) |
+| `rumble_max` | `225` | Ceiling for full-strength rumble, 1-255; `255` turns it off (DualSense default: `180`) |
+| `rumble_release_ms` | `18` | Exponential release smoothing in ms, 0-200: smooths abrupt drops and fast LFO troughs without delaying normal fades (DualSense default: `30`) |
+| `rumble_kick` | `100` | Breakaway overdrive for stopped ERM motors, 0-200% (`0` off): overcomes static friction on short 35-50 ms pulses |
+| `trigger_rumble` | `100` | How strongly Xbox Series impulse-trigger haptics (sword clashes, blacksmithing, whetstone, lockpicking, clinches) blend into the grip motors, 0-100% (`0` off) |
 | `swap_motors` | `0` | `1` swaps left and right |
 | `keep_alive` | `1` | Keep the pad connected to the game while it sleeps; `0` lets it disconnect from XInput. KCD2's GameInput pad stays connected either way, centred while the pad is away |
 | `log` | `1` | `0` off, `1` events, `2` also what the game does with the pad: its rumble as it asks for it (`game rumble (GameInput)`, then XInput's 0-65535 and the motor levels), each `motor report` sent, and for the first minute how often it reads the pad |
@@ -145,27 +169,39 @@ the DualSense library.
 
 ## Rumble
 
-KCD2 sends an Xbox pad the same rumble strengths it sends a DualSense (0-1, through GameInput's
-`SetRumbleState`; padbridge passes them on as XInput's 0-65535). Strong effects
-(hits, falls) are near full strength, but many everyday ones (doors, menus) are written once for
-every pad at 4-10%: a door peaks at 5%, after a 0.4 s fade-in. A DualSense's voice coils play that;
-the 8BitDo's motors (ERM, like an Xbox pad's) are only felt from about level 4 of 255 and push with
-the square of their speed, so a linear 13 of 255 is barely there. The game's own Xbox 360 overrides
-lift such effects about threefold (10% to 30%) and leave strong ones alone, but doors have none.
+KCD2 drives an Xbox Series pad at 200 Hz through GameInput's `SetRumbleState` (low/high grip motors
+plus left/right impulse triggers). Strong effects (hits, falls) are near full strength, while many
+everyday Xbox Series presets are brief and gentle: menu ticks at 4% for 50 ms, doors ramping 0-5%
+over 400 ms, sprinting footsteps and horse gallop at 10% for 50 ms, and lockpicking at 0-10%. Major
+combat and crafting effects (sword clashes, clinches, blacksmithing hammering, whetstone,
+lockpicking, crossbow shots) also send substantial energy to the Xbox Series trigger motors.
 
-So the game's 0-1 goes through `rumble_gamma` (default 0.6) before it becomes the motor's 0-255:
+The 8BitDo's ERM motors have static friction (stiction) and rotational inertia, so raw low PWM on a
+50 ms pulse stalls randomly, fast 125 Hz single-step updates congest the 2.4 GHz link, and dropped
+trigger channels mute half of combat and crafting feedback. padbridge's Xbox haptic engine handles
+all four:
 
-| Game asks | 5% (door) | 10% | 30% | 50% | 80% | 100% |
+- **Trigger blending (`trigger_rumble`):** screen-blends left/right trigger haptics into the grip
+  motors so sword clash rings, blacksmithing shudders, clinches, whetstone grinding and lockpicking
+  tension come through naturally without clipping.
+- **Calibrated ERM curve (`rumble_gamma`, `rumble_floor`, `rumble_max`):** maps `0-1` through
+  `x^0.58` onto `20-225` (with a smooth ultra-low knee below 1% so slow door ramps never pop at
+  start), keeping gentle effects reliably spinning while avoiding harsh 255 shell rattle:
+
+| Game asks | 5% (door) | 10% (gallop) | 30% | 50% | 80% | 100% |
 |---|---|---|---|---|---|---|
-| Motor, `rumble_gamma = 0.6` | 42 | 64 | 124 | 168 | 223 | 255 |
-| Motor, `rumble_gamma = 1` (linear) | 13 | 26 | 77 | 128 | 204 | 255 |
+| Motor (default) | 56 | 74 | 122 | 157 | 200 | 225 |
+| Motor (`gamma=1, floor=0, max=255`) | 13 | 26 | 77 | 128 | 204 | 255 |
 
-then times `rumble_strength`, then lifted onto `rumble_floor`-255; a nonzero request is never
-rounded to silence. Motor reports go out at most every 8 ms; a motor starting or jumping up by 32 or
-more (a hit, a shot) goes out within 2 ms; a held level is resent before the receiver's 200 ms
-timeout. With `log = 2` the log shows each change the game asks for and the motor levels it became.
-Xbox Series pads also have trigger motors, which KCD2 drives for some effects; the 8BitDo has none,
-so those values are only logged (`game rumble (GameInput) … triggers`).
+- **Breakaway overdrive (`rumble_kick`):** tracks an estimated rotor speed per motor (heavy left vs
+  light right) and gives crisp starts from standstill a brief 14-20 ms breakaway pulse so 35-50 ms
+  footsteps, hoofbeats and menu ticks always spin up cleanly without stalling, while slow ramp-ins
+  stay untouched.
+- **Release smoothing & clean RF pacing (`rumble_release_ms`):** rises land within 2 ms, stops go
+  out within 2 ms, falls glide through an 18 ms exponential release so 8-15 Hz oscillations
+  (whetstone, bow draw, perfect block) stay smooth without ERM chatter, and mid-run updates pace to
+  ~70 Hz (14 ms) with a 4-step deadband (resent every 80 ms before the receiver's 200 ms timeout).
+  With `log = 2` the log shows each change the game asks for and the motor levels sent.
 
 To feel the raw motor levels, with the game closed or open:
 
@@ -269,7 +305,7 @@ instead of clipping.
 With the game closed, put the game back as it was, remove the launch option, then delete the files:
 
 ```bash
-padbridge-mode dualsense
+padbridge-mode off
 ```
 
 ```bash

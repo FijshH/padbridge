@@ -28,7 +28,7 @@
 #include <string.h>
 #include <xinput.h>
 
-#define PB_WIN_VERSION "0.5.1"
+#define PB_WIN_VERSION "0.6.0"
 
 #define E_NOTFOUND_ HRESULT_FROM_WIN32(ERROR_NOT_FOUND)
 #define GAMEINPUT_E_READING_NOT_FOUND ((HRESULT)0x838A0003)
@@ -40,9 +40,11 @@ typedef void(CALLBACK *device_callback)(uint64_t token, void *context, void *dev
 
 // --- log (same file as padbridge.dylib and xinput9_1_0.dll) ---
 
-// padbridge.conf's "log": 0 off, 1 events (the default), 2 also what the game
-// does with the pad (its rumble, how often it reads).
+// padbridge.conf's "log" (0 off, 1 events, 2 detail) and "trigger_rumble"
+// (0-100 percent; how strongly Xbox Series trigger haptics blend into the
+// 8BitDo's grip motors, default 100).
 static int log_level = 1;
+static int trigger_rumble = 100;
 static HANDLE log_file = INVALID_HANDLE_VALUE;
 
 static BOOL CALLBACK open_log(INIT_ONCE *once, void *param, void **ctx) {
@@ -56,10 +58,13 @@ static BOOL CALLBACK open_log(INIT_ONCE *once, void *param, void **ctx) {
     if (conf) {
         char line[256];
         while (fgets(line, sizeof line, conf)) {
+            char key[64], val[128];
             char *hash = strchr(line, '#');
             if (hash) *hash = 0;
-            int v;
-            if (sscanf(line, " log = %d", &v) == 1) log_level = v;
+            if (sscanf(line, " %63[a-z_0-9] = %127s", key, val) != 2) continue;
+            int v = atoi(val);
+            if (!strcmp(key, "log")) log_level = v < 0 ? 0 : v;
+            else if (!strcmp(key, "trigger_rumble")) trigger_rumble = v < 0 ? 0 : v > 100 ? 100 : v;
         }
         fclose(conf);
     }
@@ -70,9 +75,13 @@ static BOOL CALLBACK open_log(INIT_ONCE *once, void *param, void **ctx) {
     return TRUE;
 }
 
-static void gi_logv(int level, const char *fmt, va_list ap) {
+static void ensure_config(void) {
     static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
     InitOnceExecuteOnce(&once, open_log, NULL, NULL);
+}
+
+static void gi_logv(int level, const char *fmt, va_list ap) {
+    ensure_config();
     if (log_level < level || log_file == INVALID_HANDLE_VALUE) return;
     char line[512];
     SYSTEMTIME t;
@@ -214,28 +223,48 @@ static BOOL have_xinput(void) {
 }
 
 // GameInputRumbleParams (v0): low frequency, high frequency, left trigger,
-// right trigger, each 0-1. The two main motors go to padbridge's XInput (same
-// curve and pacing). The 8BitDo has no trigger motors; those are only logged.
+// right trigger, each 0-1. The 8BitDo has no trigger motors, yet KCD2 sends
+// major gameplay effects there (sword clash ring, clinch, blacksmithing
+// shudder, whetstone, lockpicking, crossbow snap). Screen-blending trigger
+// channels into the grip motors preserves those effects without clipping or
+// washing out normal grip rumble.
+static float clamp01(float x) { return !(x > 0.0f) ? 0.0f : x > 1.0f ? 1.0f : x; }
 
 static void WINAPI dev_SetRumbleState(object *o, const float *params) {
     CALLED("IGameInputDevice::SetRumbleState");
     (void)o;
+    ensure_config();
+    static SRWLOCK rumble_log_lock = SRWLOCK_INIT;
     static float last[4] = {-1, -1, -1, -1};
+    static LONG logged;  // the first 200 changes: enough to see what the game does, no flood
     float p[4] = {0, 0, 0, 0};
     if (params) memcpy(p, params, sizeof p);
-    static LONG logged;  // the first 200 changes: enough to see what the game does, no flood
+    for (int i = 0; i < 4; i++) p[i] = clamp01(p[i]);
+    BOOL log_it = FALSE;
+    AcquireSRWLockExclusive(&rumble_log_lock);
     if (memcmp(p, last, sizeof p)) {
         memcpy(last, p, sizeof p);
-        if (InterlockedIncrement(&logged) <= 200)
-            gi_detail("game rumble (GameInput) low %.3f high %.3f triggers %.3f %.3f", p[0], p[1], p[2], p[3]);
+        if (logged < 200) {
+            logged++;
+            log_it = TRUE;
+        }
     }
+    ReleaseSRWLockExclusive(&rumble_log_lock);
+    if (log_it)
+        gi_detail("game rumble (GameInput) low %.3f high %.3f triggers %.3f %.3f", p[0], p[1], p[2], p[3]);
     if (!have_xinput()) return;
-    WORD v[2];
-    for (int i = 0; i < 2; i++) {
-        float x = p[i] < 0 ? 0 : p[i] > 1 ? 1 : p[i];
-        v[i] = (WORD)(x * 65535.0f + 0.5f);
+    float lo = p[0], hi = p[1];
+    if (trigger_rumble > 0 && (p[2] > 0.0f || p[3] > 0.0f)) {
+        float s = trigger_rumble / 100.0f;
+        float tl = clamp01(s * (0.35f * p[2] + 0.15f * p[3]));
+        float th = clamp01(s * (0.25f * p[2] + 0.45f * p[3]));
+        lo = lo + (1.0f - lo) * tl;
+        hi = hi + (1.0f - hi) * th;
     }
-    XINPUT_VIBRATION vib = {v[0], v[1]};
+    XINPUT_VIBRATION vib = {
+        (WORD)(clamp01(lo) * 65535.0f + 0.5f),
+        (WORD)(clamp01(hi) * 65535.0f + 0.5f),
+    };
     xinput_set_state(0, &vib);
 }
 static void WINAPI dev_SetInputSynchronizationState(object *o, BOOLEAN on) { CALLED("IGameInputDevice::SetInputSynchronizationState"); (void)o, (void)on; }

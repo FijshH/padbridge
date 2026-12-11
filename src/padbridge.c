@@ -33,7 +33,7 @@
 
 #include "ds5.h"
 
-#define PB_VERSION "0.5.1"
+#define PB_VERSION "0.6.0"
 
 #define DYLD_INTERPOSE(replacement, replacee)                                              \
     __attribute__((used)) static struct {                                                  \

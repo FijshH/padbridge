@@ -8,6 +8,8 @@ CONF="$HOME/.config/padbridge/padbridge.conf"
 APP="${SteamAppId:-${SteamGameId:-1771300}}"
 # The last "mode =" line, as padbridge-mode writes and reads it.
 MODE=$(sed -n 's/^[[:space:]]*mode[[:space:]]*=[[:space:]]*\([a-z]*\).*/\1/p' "$CONF" 2>/dev/null | tail -1)
+# "padbridge-mode off": padbridge stays out of every game.
+[ "$MODE" = off ] && exec "$@"
 XBOX=0
 [ "$APP" = 1771300 ] && [ "$MODE" = xbox ] && XBOX=1
 

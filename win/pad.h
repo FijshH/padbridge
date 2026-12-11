@@ -5,7 +5,7 @@
 #include <windows.h>
 #include <stdint.h>
 
-#define PB_WIN_VERSION "0.5.1"
+#define PB_WIN_VERSION "0.6.0"
 
 #define PAD_VID 0x2DC8
 #define PAD_PID 0x3016
@@ -48,9 +48,12 @@ void pad_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 typedef struct {
     int log;
     int keep_alive;      // keep reporting a connected, centred pad while it sleeps
-    int strength;        // rumble strength, percent
+    int strength;        // rumble strength, percent (0-200)
     int swap_motors;
     double gamma;        // rumble response curve: 1 linear, below 1 lifts weak rumble
-    int floor;           // lowest motor level for any nonzero rumble, 0-200
+    int floor;           // lowest sustained motor level for nonzero rumble, 0-200
+    int max;             // soft ceiling for strong rumble, 1-255 (255: none)
+    int release_ms;      // exponential falloff time constant in ms (0: instant)
+    int kick;            // breakaway overdrive for stopped ERM motors, percent (0-200)
 } pad_config;
 extern pad_config pad_cfg;

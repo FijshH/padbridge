@@ -19,8 +19,25 @@
 #include <wchar.h>
 #include <wctype.h>
 
-// rumble_gamma 0.6: see level().
-pad_config pad_cfg = {.log = 1, .keep_alive = 1, .strength = 100, .swap_motors = 0, .gamma = 0.6, .floor = 0};
+// Defaults tuned for the 8BitDo Ultimate C 2.4G's ERM motors in KCD2:
+// - gamma 0.58 + floor 20 lift gentle XBS effects (doors 5%, footsteps/gallop
+//   10%, menus 4%) cleanly above motor stall without flattening strong hits.
+// - max 225 avoids harsh plastic-shell rattle at full scale (255 disables).
+// - release_ms 18 smooths abrupt drops and 8-15 Hz LFO troughs without adding
+//   lag to normal fades.
+// - kick 100 applies a brief breakaway overdrive on crisp starts from standstill
+//   so short 35-50 ms pulses never stall on static friction.
+pad_config pad_cfg = {
+    .log = 1,
+    .keep_alive = 1,
+    .strength = 100,
+    .swap_motors = 0,
+    .gamma = 0.58,
+    .floor = 20,
+    .max = 225,
+    .release_ms = 18,
+    .kick = 100,
+};
 
 // --- log and config ---
 
@@ -74,6 +91,9 @@ static void load_config(void) {
         else if (!strcmp(key, "rumble_strength")) pad_cfg.strength = num < 0 ? 0 : num > 200 ? 200 : num;
         else if (!strcmp(key, "swap_motors")) pad_cfg.swap_motors = num != 0;
         else if (!strcmp(key, "rumble_floor")) pad_cfg.floor = num < 0 ? 0 : num > 200 ? 200 : num;
+        else if (!strcmp(key, "rumble_max")) pad_cfg.max = num < 1 ? 1 : num > 255 ? 255 : num;
+        else if (!strcmp(key, "rumble_release_ms")) pad_cfg.release_ms = num < 0 ? 0 : num > 200 ? 200 : num;
+        else if (!strcmp(key, "rumble_kick")) pad_cfg.kick = num < 0 ? 0 : num > 200 ? 200 : num;
         else if (!strcmp(key, "rumble_gamma")) {
             // Not a number ("0,6", "nan") keeps the default rather than becoming
             // 0.3, the strongest lift.
@@ -211,6 +231,8 @@ static void lose_device(HANDLE rd) {
 // already finds it connected.
 static HANDLE first_scan;
 
+static void wake_rumble(void);
+
 static DWORD WINAPI reader_thread(void *arg) {
     (void)arg;
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
@@ -243,7 +265,7 @@ static DWORD WINAPI reader_thread(void *arg) {
         ReleaseSRWLockExclusive(&state_lock);
         SetEvent(first_scan);
         if (!dud) pad_log("8BitDo %s (input %lu, output %lu bytes)", back ? "back" : "found", in_len, o_len);
-        pad_rumble(-1, -1);  // replay whatever the game asked for meanwhile
+        wake_rumble();  // replay whatever the game asked for meanwhile
 
         uint8_t buf[256];
         if (in_len > sizeof buf) in_len = sizeof buf;
@@ -273,21 +295,29 @@ static DWORD WINAPI reader_thread(void *arg) {
 // The receiver's vendor output report 0x81: 81 11 04 08, a little-endian duration
 // in ms, then left (heavy) and right (light) strength 0-255. It stops the motors
 // itself when the duration runs out, so a held level is written again before then.
-#define MOTOR_GAP_MS 8        // least time between motor reports
-#define MOTOR_KICK_GAP_MS 2   // the same for a motor starting or jumping up
-#define MOTOR_REFRESH_MS 60   // a held level is resent this often (it lasts 200 ms)
+//
+// ERM motors have a ~35-55 ms mechanical time constant and cross a 2.4 GHz link
+// shared with 250 Hz input reports. Starts, stops and sharp jumps go out within
+// 2 ms; smooth ramps update at ~70 Hz (14 ms) once a motor moves by at least 4
+// steps, avoiding RF congestion and firmware timer-reset chatter from 1-step
+// writes at 125 Hz.
+#define MOTOR_GAP_US 14000ull      // least time between smooth updates (~70 Hz)
+#define MOTOR_KICK_GAP_US 2000ull  // starts, stops and sharp jumps go out at once
+#define MOTOR_REFRESH_US 80000ull  // held level resent every 80 ms (packet lasts 200 ms)
+#define MOTOR_DELTA_MIN 4          // smallest mid-run change worth an RF packet
+#define MOTOR_JUMP_FAST 24         // jump size that bypasses MOTOR_GAP_US
 
 static CRITICAL_SECTION rumble_cs;
 static CONDITION_VARIABLE rumble_cv;
 static float want_low, want_high;
 static BOOL rumble_dirty;
 
-static ULONGLONG now_ms(void) {
+static ULONGLONG now_us(void) {
     static LARGE_INTEGER f;
     LARGE_INTEGER c;
     if (!f.QuadPart) QueryPerformanceFrequency(&f);
     QueryPerformanceCounter(&c);
-    return (ULONGLONG)(c.QuadPart * 1000 / f.QuadPart);
+    return (ULONGLONG)(c.QuadPart / f.QuadPart * 1000000 + c.QuadPart % f.QuadPart * 1000000 / f.QuadPart);
 }
 
 static BOOL send_motors(uint8_t left, uint8_t right) {
@@ -300,42 +330,71 @@ static BOOL send_motors(uint8_t left, uint8_t right) {
     return ok;
 }
 
-// XInput level 0-1 to motor level 0-255: x^rumble_gamma, times rumble_strength,
-// then lifted onto rumble_floor..255.
+// Game level 0-1 to normalized motor drive 0-1, after rumble_gamma,
+// rumble_strength, rumble_floor and rumble_max.
 //
-// KCD2 drives XInput motors with min(|strength|, 1) * 65535, the same strength
-// its PlayStation path sends as strength * 255. Many everyday effects (doors,
-// menus) are written once for every pad at 4-10% (a door peaks at 0.05, a fast
-// one at 0.1, after a 0.4 s fade-in): a DualSense's voice coils play that, but
-// an ERM motor like the 8BitDo's is only felt from about level 4 and pushes
-// with the square of its speed, so 13-25 of 255 is barely there. Warhorse's own
-// Xbox 360 overrides in oldschool_haptics.xml lift such effects about threefold
-// (0.04 to 0.1, 0.1 to 0.3) and leave strong ones alone. The default gamma, 0.6,
-// does about that: 0.05 -> 42, 0.1 -> 64, 0.3 -> 124, 0.5 -> 168, 0.8 -> 223,
-// 1 -> 255; a fade-in is felt from its first few percent. 1 is linear.
-static uint8_t level(float v) {
-    if (v <= 0 || pad_cfg.strength <= 0) return 0;
-    double x = v >= 1 ? 1 : pow(v, pad_cfg.gamma);
-    x *= pad_cfg.strength / 100.0;
-    if (x > 1) x = 1;
+// KCD2's Xbox Series presets put everyday effects (menus, doors, footsteps,
+// horse gallop, lockpicking) at 4-10% with 50 ms pulses or slow 400 ms ramps.
+// Mapping x^gamma onto [floor, max] keeps low levels above motor stall while
+// preserving separation up to heavy hits and avoiding harsh 255 plastic rattle.
+// Below v = 0.01 a smooth knee prevents ultra-quiet fade-ins (doors) from
+// popping on their first frame.
+static double level_norm(float v) {
+    if (!(v > 1e-4f) || pad_cfg.strength <= 0) return 0.0;
+    double dv = v >= 1.0f ? 1.0 : (double)v;
+    double scale = pad_cfg.strength / 100.0;
     double lo = pad_cfg.floor / 255.0;
-    x = lo + x * (1 - lo);
-    int l = (int)(x * 255.0 + 0.5);
-    return (uint8_t)(l < 1 ? 1 : l > 255 ? 255 : l);  // a nonzero request never rounds to silence
+    double hi = pad_cfg.max / 255.0;
+    if (hi < lo) hi = lo;
+    double x = pow(dv, pad_cfg.gamma) * scale;
+    if (x > 1.0) {
+        double extra = 1.0 - hi;
+        return extra > 1e-6 ? hi + extra * tanh((x - 1.0) / fmax(extra, 0.1)) : hi;
+    }
+    if (dv < 0.01) {
+        double t = dv / 0.01;
+        double at01 = lo + (pow(0.01, pad_cfg.gamma) * scale) * (hi - lo);
+        if (at01 > hi) at01 = hi;
+        return at01 * (0.45 + 0.55 * t) * t;
+    }
+    return lo + x * (hi - lo);
+}
+
+static uint8_t quantize_motor(double cmd, float raw) {
+    if (!(cmd > 0.0)) return 0;
+    int lv = (int)(cmd * 255.0 + 0.5);
+    if (pad_cfg.floor > 0) {
+        int min_run = (pad_cfg.floor * 4) / 5;   // 16 at default floor 20
+        int min_emit = (pad_cfg.floor * 3) / 5;  // 12 at default floor 20
+        if (raw > 0.003f && lv > 0 && lv < min_run) lv = min_run;
+        if (lv < min_emit) return 0;
+    } else if (lv < 1) {
+        lv = 1;
+    }
+    return (uint8_t)(lv > 255 ? 255 : lv);
 }
 
 void pad_motor_levels(float low, float high, uint8_t *left, uint8_t *right) {
-    *left = level(pad_cfg.swap_motors ? high : low);
-    *right = level(pad_cfg.swap_motors ? low : high);
+    float rl = pad_cfg.swap_motors ? high : low;
+    float rh = pad_cfg.swap_motors ? low : high;
+    *left = quantize_motor(level_norm(rl), rl);
+    *right = quantize_motor(level_norm(rh), rh);
 }
 
 static DWORD WINAPI rumble_thread(void *arg) {
     (void)arg;
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     uint8_t sent_l = 0, sent_r = 0;
-    ULONGLONG sent_at = 0;
+    ULONGLONG sent_at = 0, last_tick = 0;
     DWORD gen = 0;
     int failures = 0;
+    // Per-motor physical state: smoothed envelope, estimated rotor speed, and
+    // remaining breakaway overdrive pulse (heavy left vs light right motor).
+    double env_l = 0, env_r = 0;
+    double spin_l = 0, spin_r = 0;
+    double kick_l_ms = 0, kick_r_ms = 0;
+    double kick_lv_l = 0, kick_lv_r = 0;
+    float prev_l = 0, prev_r = 0;
     EnterCriticalSection(&rumble_cs);
     for (;;) {
         float lo = want_low, hi = want_high;
@@ -346,51 +405,159 @@ static DWORD WINAPI rumble_thread(void *arg) {
         DWORD g = device_generation;
         BOOL have = write_dev != INVALID_HANDLE_VALUE;
         ReleaseSRWLockShared(&write_lock);
-        if (g != gen) gen = g, sent_l = sent_r = 0, sent_at = 0;  // a new device starts silent
+        if (g != gen) {
+            gen = g;
+            sent_l = sent_r = 0;
+            sent_at = 0;
+            env_l = env_r = 0;
+            spin_l = spin_r = 0;
+            kick_l_ms = kick_r_ms = 0;
+            prev_l = prev_r = 0;
+            failures = 0;
+        }
 
-        uint8_t out_l, out_r;
-        pad_motor_levels(lo, hi, &out_l, &out_r);
-        ULONGLONG now = now_ms();
-        BOOL changed = out_l != sent_l || out_r != sent_r;
-        BOOL refresh = (out_l || out_r) && now - sent_at >= MOTOR_REFRESH_MS;
-        BOOL kick = (out_l && !sent_l) || (out_r && !sent_r) || out_l >= sent_l + 32 || out_r >= sent_r + 32;
-        ULONGLONG gap = kick ? MOTOR_KICK_GAP_MS : MOTOR_GAP_MS;
-        BOOL too_soon = now - sent_at < gap;
-        if (have && (changed || refresh) && !too_soon) {
+        ULONGLONG now = now_us();
+        double dt_ms = last_tick ? (double)(now - last_tick) / 1000.0 : 0.0;
+        last_tick = now;
+        double spin_dt = dt_ms > 2000.0 ? 2000.0 : dt_ms;
+        double env_dt = dt_ms > 200.0 ? 200.0 : dt_ms;
+
+        // Advance physical rotor coast-down / spin-up from the previous command.
+        if (spin_dt > 0.0) {
+            double sent_nl = sent_l / 255.0, sent_nr = sent_r / 255.0;
+            double tau_l = sent_nl > spin_l ? 40.0 : 60.0;
+            double tau_r = sent_nr > spin_r ? 25.0 : 40.0;
+            spin_l += (sent_nl - spin_l) * (1.0 - exp(-spin_dt / tau_l));
+            spin_r += (sent_nr - spin_r) * (1.0 - exp(-spin_dt / tau_r));
+            if (spin_l < 1e-4) spin_l = 0.0;
+            if (spin_r < 1e-4) spin_r = 0.0;
+            if (kick_l_ms > 0.0) kick_l_ms = fmax(0.0, kick_l_ms - env_dt);
+            if (kick_r_ms > 0.0) kick_r_ms = fmax(0.0, kick_r_ms - env_dt);
+        }
+
+        float raw_l = pad_cfg.swap_motors ? hi : lo;
+        float raw_r = pad_cfg.swap_motors ? lo : hi;
+        double tgt_l = level_norm(raw_l);
+        double tgt_r = level_norm(raw_r);
+
+        // Instant rises; exponential release on falls so 8-15 Hz LFO troughs
+        // glide smoothly without ERM chatter while normal fades track cleanly.
+        double decay = (pad_cfg.release_ms > 0 && env_dt > 0.0) ? exp(-env_dt / (double)pad_cfg.release_ms) : 0.0;
+        if (pad_cfg.release_ms > 0 && env_dt == 0.0) decay = 1.0;
+        env_l = tgt_l >= env_l ? tgt_l : fmax(tgt_l, env_l * decay);
+        env_r = tgt_r >= env_r ? tgt_r : fmax(tgt_r, env_r * decay);
+        double stop_cut = pad_cfg.floor > 0 ? fmax(10.0, pad_cfg.floor * 0.70) / 255.0 : 4.0 / 255.0;
+        if (tgt_l == 0.0 && env_l < stop_cut) env_l = 0.0;
+        if (tgt_r == 0.0 && env_r < stop_cut) env_r = 0.0;
+
+        // Breakaway overdrive on crisp starts from standstill (raw >= 0.025):
+        // overcomes ERM static friction on short 35-50 ms pulses (footsteps,
+        // gallop, menu ticks, jumps) without adding a bump to slow fade-ins.
+        if (pad_cfg.kick > 0) {
+            double ks = pad_cfg.kick / 100.0;
+            if (raw_l >= 0.025f && prev_l < 0.01f && spin_l < 0.14) {
+                double cap = fmin(0.90, 0.58 * (ks > 1.0 ? ks : 1.0));
+                kick_l_ms = 20.0;
+                kick_lv_l = fmin(cap, env_l + fmin(0.26, 0.08 + 0.70 * env_l) * ks);
+            }
+            if (raw_r >= 0.025f && prev_r < 0.01f && spin_r < 0.14) {
+                double cap = fmin(0.90, 0.46 * (ks > 1.0 ? ks : 1.0));
+                kick_r_ms = 14.0;
+                kick_lv_r = fmin(cap, env_r + fmin(0.24, 0.06 + 0.65 * env_r) * ks);
+            }
+        }
+        if (env_l == 0.0) kick_l_ms = 0.0;
+        if (env_r == 0.0) kick_r_ms = 0.0;
+        prev_l = raw_l;
+        prev_r = raw_r;
+
+        double cmd_l = kick_l_ms > 0.0 ? fmax(env_l, kick_lv_l) : env_l;
+        double cmd_r = kick_r_ms > 0.0 ? fmax(env_r, kick_lv_r) : env_r;
+        uint8_t out_l = quantize_motor(cmd_l, raw_l);
+        uint8_t out_r = quantize_motor(cmd_r, raw_r);
+
+        int dl = abs((int)out_l - (int)sent_l);
+        int dr = abs((int)out_r - (int)sent_r);
+        BOOL edge = (!out_l != !sent_l) || (!out_r != !sent_r);
+        BOOL big = dl >= MOTOR_JUMP_FAST || dr >= MOTOR_JUMP_FAST;
+        BOOL sig = dl >= MOTOR_DELTA_MIN || dr >= MOTOR_DELTA_MIN;
+        BOOL want_send = edge || sig;
+        BOOL refresh = (out_l || out_r) && (!sent_at || now - sent_at >= MOTOR_REFRESH_US);
+        ULONGLONG gap = (edge || big) ? MOTOR_KICK_GAP_US : MOTOR_GAP_US;
+        BOOL too_soon = sent_at && (now - sent_at < gap);
+        BOOL write_failed = FALSE;
+
+        if (have && (want_send || refresh) && !too_soon) {
             if (send_motors(out_l, out_r)) {
-                if (changed && pad_cfg.log >= 2) pad_log("motor report %3d %3d", out_l, out_r);
-                sent_l = out_l, sent_r = out_r, sent_at = now, failures = 0;
-            } else if (failures++ < 3) {
-                pad_log("motor report failed: %lu", GetLastError());
+                if ((out_l != sent_l || out_r != sent_r) && pad_cfg.log >= 2)
+                    pad_log("motor report %3d %3d", out_l, out_r);
+                sent_l = out_l, sent_r = out_r;
+                sent_at = now_us();
+                now = sent_at;
+                failures = 0;
+            } else {
+                write_failed = TRUE;
+                if (failures++ < 3) pad_log("motor report failed: %lu", GetLastError());
             }
         }
 
         EnterCriticalSection(&rumble_cs);
-        BOOL pending = have && changed && too_soon;
+        BOOL pending = have && want_send && too_soon;
+        BOOL kicking = have && (kick_l_ms > 0.0 || kick_r_ms > 0.0);
+        BOOL fading = have && (fabs(env_l - tgt_l) > 1e-4 || fabs(env_r - tgt_r) > 1e-4);
         if (!rumble_dirty) {
-            DWORD wait = pending ? (DWORD)(gap - (now - sent_at))
-                       : (out_l || out_r) && have ? (DWORD)(MOTOR_REFRESH_MS - (now - sent_at < MOTOR_REFRESH_MS ? now - sent_at : 0))
-                       : INFINITE;
-            SleepConditionVariableCS(&rumble_cv, &rumble_cs, wait ? wait : 1);
+            DWORD wait = INFINITE;
+            if (write_failed && have) {
+                wait = failures >= 3 ? 100 : (DWORD)(MOTOR_GAP_US / 1000);
+            } else {
+                if (pending) {
+                    ULONGLONG rem_us = gap - (now - sent_at);
+                    DWORD ms = (DWORD)((rem_us + 999) / 1000);
+                    if (ms < wait) wait = ms ? ms : 1;
+                }
+                if (kicking) {
+                    double k = kick_l_ms > 0.0 && kick_r_ms > 0.0 ? fmin(kick_l_ms, kick_r_ms)
+                               : kick_l_ms > 0.0 ? kick_l_ms : kick_r_ms;
+                    DWORD ms = (DWORD)ceil(k);
+                    if (ms < wait) wait = ms ? ms : 1;
+                }
+                if (fading) {
+                    DWORD ms = (DWORD)(MOTOR_GAP_US / 1000);
+                    if (ms < wait) wait = ms;
+                }
+                if ((sent_l || sent_r) && have) {
+                    ULONGLONG elapsed = sent_at && now > sent_at ? now - sent_at : 0;
+                    ULONGLONG rem_us = elapsed < MOTOR_REFRESH_US ? MOTOR_REFRESH_US - elapsed : 1000;
+                    DWORD ms = (DWORD)((rem_us + 999) / 1000);
+                    if (ms < wait) wait = ms ? ms : 1;
+                }
+            }
+            SleepConditionVariableCS(&rumble_cv, &rumble_cs, wait);
         }
     }
     return 0;
 }
 
-// low/high below 0 keep the current levels and only wake the thread.
-void pad_rumble(float low, float high) {
+static void wake_rumble(void) {
     pad_start();
     EnterCriticalSection(&rumble_cs);
-    if (low >= 0) {
-        if (low > 1) low = 1;
-        if (high > 1) high = 1;
-        if (high < 0) high = 0;
-        if (low == want_low && high == want_high) {
-            LeaveCriticalSection(&rumble_cs);
-            return;
-        }
-        want_low = low, want_high = high;
+    rumble_dirty = TRUE;
+    WakeConditionVariable(&rumble_cv);
+    LeaveCriticalSection(&rumble_cs);
+}
+
+void pad_rumble(float low, float high) {
+    pad_start();
+    if (!(low > 0.0f)) low = 0.0f;
+    else if (low > 1.0f) low = 1.0f;
+    if (!(high > 0.0f)) high = 0.0f;
+    else if (high > 1.0f) high = 1.0f;
+    EnterCriticalSection(&rumble_cs);
+    if (low == want_low && high == want_high) {
+        LeaveCriticalSection(&rumble_cs);
+        return;
     }
+    want_low = low, want_high = high;
     rumble_dirty = TRUE;
     WakeConditionVariable(&rumble_cv);
     LeaveCriticalSection(&rumble_cs);
