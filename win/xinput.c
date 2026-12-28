@@ -65,6 +65,8 @@ static void to_xinput(const pad_state *s, XINPUT_GAMEPAD *g, BOOL guide) {
     g->sThumbRY = axis_y(s->ry);
 }
 
+static volatile LONG xinput_enabled = 1;
+
 static DWORD get_state(DWORD index, XINPUT_STATE *st, BOOL guide) {
     if (!st) return ERROR_BAD_ARGUMENTS;
     if (index >= XUSER_MAX_COUNT) return ERROR_BAD_ARGUMENTS;
@@ -72,6 +74,10 @@ static DWORD get_state(DWORD index, XINPUT_STATE *st, BOOL guide) {
     DWORD seq;
     if (index != 0 || !pad_get(&s, &seq)) return ERROR_DEVICE_NOT_CONNECTED;
     st->dwPacketNumber = seq;
+    if (!InterlockedCompareExchange(&xinput_enabled, 0, 0)) {
+        ZeroMemory(&st->Gamepad, sizeof st->Gamepad);
+        return ERROR_SUCCESS;
+    }
     to_xinput(&s, &st->Gamepad, guide);
     return ERROR_SUCCESS;
 }
@@ -104,8 +110,42 @@ DWORD WINAPI XInputSetState(DWORD index, XINPUT_VIBRATION *v) {
                 on ? "" : " (no pad)");
     }
     if (!on) return ERROR_DEVICE_NOT_CONNECTED;
+    if (!InterlockedCompareExchange(&xinput_enabled, 0, 0)) {
+        pad_rumble(0.0f, 0.0f);
+        return ERROR_SUCCESS;
+    }
     pad_rumble(low, high);
     return ERROR_SUCCESS;
+}
+
+void WINAPI XInputEnable(WINBOOL enable) {
+    InterlockedExchange(&xinput_enabled, enable ? 1 : 0);
+    if (!enable) pad_rumble(0.0f, 0.0f);
+}
+
+DWORD WINAPI XInputGetBatteryInformation(DWORD index, BYTE dev_type, XINPUT_BATTERY_INFORMATION *info) {
+    if (index >= XUSER_MAX_COUNT || !info) return ERROR_BAD_ARGUMENTS;
+    pad_state s;
+    DWORD seq;
+    if (index != 0 || !pad_get(&s, &seq)) return ERROR_DEVICE_NOT_CONNECTED;
+    if (dev_type == BATTERY_DEVTYPE_GAMEPAD) {
+        info->BatteryType = BATTERY_TYPE_UNKNOWN;
+        info->BatteryLevel = BATTERY_LEVEL_FULL;
+    } else {
+        info->BatteryType = BATTERY_TYPE_DISCONNECTED;
+        info->BatteryLevel = BATTERY_LEVEL_EMPTY;
+    }
+    return ERROR_SUCCESS;
+}
+
+DWORD WINAPI XInputGetKeystroke(DWORD index, DWORD reserved, PXINPUT_KEYSTROKE keystroke) {
+    (void)reserved;
+    if ((index >= XUSER_MAX_COUNT && index != XUSER_INDEX_ANY) || !keystroke)
+        return ERROR_BAD_ARGUMENTS;
+    pad_state s;
+    DWORD seq;
+    if ((index == 0 || index == XUSER_INDEX_ANY) && pad_get(&s, &seq)) return ERROR_EMPTY;
+    return ERROR_DEVICE_NOT_CONNECTED;
 }
 
 DWORD WINAPI XInputGetCapabilities(DWORD index, DWORD flags, XINPUT_CAPABILITIES *caps) {

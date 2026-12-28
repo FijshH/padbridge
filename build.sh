@@ -4,8 +4,8 @@
 #   bin/padbridge          the Steam launch option wrapper
 #   bin/padbridge-rumble   motor test, for tuning rumble settings
 #   bin/padbridge-mode     switches the game between the Xbox and DualSense methods
-#   lib/padbridge/*.dll    the Xbox method (xinput9_1_0.dll, gameinput.dll), built
-#                          with mingw-w64 when present
+#   lib/padbridge/*.dll    the Xbox method (xinput9_1_0.dll, xinput1_3.dll,
+#                          gameinput.dll), built with mingw-w64 when present
 set -e
 cd "$(dirname "$0")"
 PREFIX="${PREFIX:-$HOME/.local}"
@@ -22,6 +22,8 @@ WINCC=x86_64-w64-mingw32-gcc
 if command -v $WINCC >/dev/null 2>&1; then
   $WINCC -O2 -Wall -Wextra -Wno-unused-parameter -shared -static-libgcc -o build/xinput9_1_0.dll \
          win/xinput.c win/pad.c win/xinput9_1_0.def -lhid -lsetupapi
+  $WINCC -O2 -Wall -Wextra -Wno-unused-parameter -shared -static-libgcc -o build/xinput1_3.dll \
+         win/xinput.c win/pad.c win/xinput1_3.def -lhid -lsetupapi
   $WINCC -O2 -Wall -Wextra -Wno-unused-parameter -shared -static-libgcc -o build/gameinput.dll \
          win/gameinput.c win/gameinput.def
   $WINCC -O2 -Wall -o build/xinput-test.exe win/xinput-test.c
@@ -34,7 +36,7 @@ install -m 0644 build/padbridge.dylib "$PREFIX/lib/padbridge.dylib"
 install -m 0755 scripts/padbridge-launch "$PREFIX/bin/padbridge"
 install -m 0755 build/padbridge-rumble "$PREFIX/bin/padbridge-rumble"
 install -m 0755 scripts/padbridge-mode "$PREFIX/bin/padbridge-mode"
-for dll in xinput9_1_0.dll gameinput.dll; do
+for dll in xinput9_1_0.dll xinput1_3.dll gameinput.dll; do
   [ -f "build/$dll" ] || continue
   mkdir -p "$PREFIX/lib/padbridge"
   install -m 0644 "build/$dll" "$PREFIX/lib/padbridge/$dll"

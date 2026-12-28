@@ -5,17 +5,50 @@
 # processes (it forwards that variable and drops most others), so the library
 # goes in front of whatever Steam put there, once.
 CONF="$HOME/.config/padbridge/padbridge.conf"
+GAMES_CONF="$HOME/.config/padbridge/games.conf"
 APP="${SteamAppId:-${SteamGameId:-1771300}}"
 # The last "mode =" line, as padbridge-mode writes and reads it.
 MODE=$(sed -n 's/^[[:space:]]*mode[[:space:]]*=[[:space:]]*\([a-z]*\).*/\1/p' "$CONF" 2>/dev/null | tail -1)
 # "padbridge-mode off": padbridge stays out of every game.
 [ "$MODE" = off ] && exec "$@"
-XBOX=0
-[ "$APP" = 1771300 ] && [ "$MODE" = xbox ] && XBOX=1
 
-# Kingdom Come: Deliverance II in xbox mode reads the pad through its DLLs, so
-# the DualSense library stays out of it (the pad would show up twice); every
-# other game, and this one in dualsense mode, gets it.
+STEAM="$HOME/Library/Application Support/Steam/steamapps"
+XBOX=0
+GAME_BIN=""
+PFX=""
+DLLS=""
+if [ "$MODE" = xbox ]; then
+  case "$APP" in
+    1771300)
+      XBOX=1
+      GAME_BIN="$STEAM/common/KingdomComeDeliverance2/Bin/Win64MasterMasterSteamPGO"
+      PFX="$STEAM/compatdata/1771300/pfx"
+      DLLS="xinput9_1_0 gameinput"
+      ;;
+    990080)
+      XBOX=1
+      GAME_BIN="$STEAM/common/Hogwarts Legacy/Phoenix/Binaries/Win64"
+      PFX="$STEAM/compatdata/990080/pfx"
+      DLLS="xinput1_3"
+      ;;
+  esac
+  # Extra games registered by bp-setup: appid|name|exe_name|game_bin|prefix|dlls
+  if [ -f "$GAMES_CONF" ]; then
+    while IFS='|' read -r g_app g_name g_exe g_bin g_pfx g_dlls; do
+      case "$g_app" in ''|'#'*) continue ;; esac
+      if [ "$g_app" = "$APP" ] && [ -n "$g_bin" ] && [ -n "$g_pfx" ] && [ -n "$g_dlls" ]; then
+        XBOX=1
+        GAME_BIN="$g_bin"
+        PFX="$g_pfx"
+        DLLS="$g_dlls"
+      fi
+    done < "$GAMES_CONF"
+  fi
+fi
+
+# Games in xbox mode read the pad through their DLLs, so the DualSense library
+# stays out of them (the pad would show up twice); every other game, and these
+# in dualsense mode, gets it.
 LIB="$HOME/.local/lib/padbridge.dylib"
 if [ $XBOX = 0 ] && [ -f "$LIB" ]; then
   case ":${STEAM_DYLD_INSERT_LIBRARIES:-}:" in
@@ -27,16 +60,13 @@ if [ $XBOX = 0 ] && [ -f "$LIB" ]; then
   esac
 fi
 
-# Xbox mode: two DLLs live in the game folder and their settings in its Wine
+# Xbox mode: the DLL(s) live in the game folder and their settings in its Wine
 # prefix. A game update, a Bridgeplay prefix rebuild or a new padbridge build
 # can undo or outdate them, so check (a few greps) and put them back before the
 # game starts. The repair itself takes about half a minute.
 if [ $XBOX = 1 ]; then
-  STEAM="$HOME/Library/Application Support/Steam/steamapps"
-  GAME_BIN="$STEAM/common/KingdomComeDeliverance2/Bin/Win64MasterMasterSteamPGO"
-  PFX="$STEAM/compatdata/1771300/pfx"
   ok=1
-  for d in xinput9_1_0 gameinput; do
+  for d in $DLLS; do
     cmp -s "$HOME/.local/lib/padbridge/$d.dll" "$GAME_BIN/$d.dll" || ok=0
     grep -q "^\"$d\"=\"native,builtin\"" "$PFX/user.reg" 2>/dev/null || ok=0
   done
@@ -46,8 +76,8 @@ if [ $XBOX = 1 ]; then
     # that can't be written (made by another user, say) must not stop the repair.
     LOG="$HOME/Library/Logs/padbridge.log"
     { : >> "$LOG"; } 2>/dev/null || LOG=/dev/null
-    echo "$(date +%H:%M:%S) [padbridge-launch] Xbox mode setup missing or outdated, repairing" >> "$LOG"
-    "$HOME/.local/bin/padbridge-mode" xbox >> "$LOG" 2>&1 || true
+    echo "$(date +%H:%M:%S) [padbridge-launch] Xbox mode setup missing or outdated for $APP, repairing" >> "$LOG"
+    PADBRIDGE_FROM_LAUNCH=1 APP="$APP" "$HOME/.local/bin/padbridge-mode" xbox >> "$LOG" 2>&1 || true
   fi
 fi
 exec "$@"

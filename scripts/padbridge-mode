@@ -1,5 +1,5 @@
 #!/bin/sh
-# padbridge-mode: switch Kingdom Come: Deliverance II between the two methods,
+# padbridge-mode: switch supported games between the two methods,
 # or turn padbridge off for a while.
 #
 #   padbridge-mode xbox        the pad is an Xbox controller to the game (default)
@@ -8,34 +8,29 @@
 #   padbridge-mode on          back to the method used before "off"
 #   padbridge-mode status
 #
-# xbox puts padbridge's xinput9_1_0.dll and gameinput.dll next to the game, tells
-# Wine to load them for KingdomCome.exe, gives the game raw HID access to the
-# 8BitDo (winebus EnableHidraw 2DC8:3016) and sets "mode = xbox", so the
-# launcher (padbridge-launch) leaves padbridge.dylib out of this game. dualsense
-# undoes all that and sets "mode = dualsense". off undoes it too, sets "mode = off"
-# (the launcher then adds nothing to any game) and remembers the method in
-# "mode_before_off" for on.
-# Run it with the game closed. GAME_DIR, PREFIX and WINE override the defaults.
+# Built-in games:
+#   1771300  Kingdom Come: Deliverance II (xinput9_1_0.dll, gameinput.dll)
+#   990080   Hogwarts Legacy              (xinput1_3.dll)
+# Extra games can be registered in ~/.config/padbridge/games.conf as:
+#   appid|name|exe_name|game_bin|prefix|dlls
+# (bp-setup manages that file automatically.)
+#
+# Run it with the game(s) closed. APP (<AppID> or all) selects a game.
+# GAME_DIR, PREFIX and WINE override the defaults for a single game.
 set -e
 MODE="${1:-status}"
 STEAM="$HOME/Library/Application Support/Steam/steamapps"
-GAME_DIR="${GAME_DIR:-$STEAM/common/KingdomComeDeliverance2}"
-BIN="$GAME_DIR/Bin/Win64MasterMasterSteamPGO"
-PREFIX="${PREFIX:-$STEAM/compatdata/1771300/pfx}"
 LIBDIR="${LIBDIR:-$HOME/.local/lib/padbridge}"
-DLLS="xinput9_1_0 gameinput"
 CONF="$HOME/.config/padbridge/padbridge.conf"
-if [ -z "${WINE:-}" ]; then
-  # The wine Bridgeplay's launcher for this game runs, so the prefix sees the same
-  # Wine build; else Bridgeplay's newest CrossOver runner.
-  WINE=$(ls -d "$HOME/Library/Application Support/bridgeplay/launchers/1771300/"*.app/Contents/MacOS/wine 2>/dev/null | head -1)
-  [ -x "$WINE" ] || WINE=$(ls -d "$HOME/Library/Application Support/bridgeplay/runners/"*/CrossOver/bin/wine 2>/dev/null | sort -V | tail -1)
+GAMES_CONF="$HOME/.config/padbridge/games.conf"
+APP_SEL="${APP:-all}"
+HAS_OVERRIDE=0
+if [ -n "${GAME_DIR:-}" ] || [ -n "${PREFIX:-}" ]; then
+  HAS_OVERRIDE=1
+  [ "$APP_SEL" = all ] && APP_SEL=1771300
 fi
-export WINELOADER="$WINE"
 
 die() { echo "padbridge-mode: $*" >&2; exit 1; }
-
-reg() { WINEPREFIX="$PREFIX" WINEDEBUG=-all "$WINE" reg "$@" >/dev/null 2>&1; }
 
 # Sets "key = value" in the conf (the last line for a key wins); no value removes it.
 set_conf() {
@@ -48,6 +43,98 @@ set_conf() {
 
 conf_get() { sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*\([a-z]*\).*/\1/p" "$CONF" 2>/dev/null | tail -1; }
 
+find_wine() {
+  local app="$1"
+  if [ -n "${WINE:-}" ]; then
+    printf '%s' "$WINE"
+    return
+  fi
+  local w
+  w=$(ls -d "$HOME/Library/Application Support/bridgeplay/launchers/$app/"*.app/Contents/MacOS/wine 2>/dev/null | head -1)
+  [ -x "$w" ] || w=$(ls -d "$HOME/Library/Application Support/bridgeplay/runners/"*/CrossOver/bin/wine 2>/dev/null | sort -V | tail -1)
+  printf '%s' "$w"
+}
+
+load_game() {
+  G_APP="$1"
+  G_NAME=""
+  G_BIN=""
+  G_PFX=""
+  G_EXE=""
+  G_DLLS=""
+  case "$G_APP" in
+    1771300)
+      G_NAME="Kingdom Come: Deliverance II"
+      G_BIN="${GAME_DIR:-$STEAM/common/KingdomComeDeliverance2}/Bin/Win64MasterMasterSteamPGO"
+      G_PFX="${PREFIX:-$STEAM/compatdata/1771300/pfx}"
+      G_EXE="KingdomCome.exe"
+      G_DLLS="xinput9_1_0 gameinput"
+      ;;
+    990080)
+      G_NAME="Hogwarts Legacy"
+      G_BIN="${GAME_DIR:-$STEAM/common/Hogwarts Legacy}/Phoenix/Binaries/Win64"
+      G_PFX="${PREFIX:-$STEAM/compatdata/990080/pfx}"
+      G_EXE="HogwartsLegacy.exe"
+      G_DLLS="xinput1_3"
+      ;;
+  esac
+  if [ -f "$GAMES_CONF" ]; then
+    while IFS='|' read -r g_app g_name g_exe g_bin g_pfx g_dlls; do
+      case "$g_app" in ''|'#'*) continue ;; esac
+      if [ "$g_app" = "$G_APP" ]; then
+        G_NAME="$g_name"
+        G_EXE="$g_exe"
+        G_BIN="$g_bin"
+        G_PFX="${PREFIX:-$g_pfx}"
+        G_DLLS="$g_dlls"
+      fi
+    done < "$GAMES_CONF"
+  fi
+  [ -n "$G_BIN" ] || die "unknown app id: $G_APP (register it in $GAMES_CONF or use bp-setup)"
+  G_PAT=$(printf '%s' "$G_EXE" | sed 's/[.]/[.]/g')
+  G_WINE=$(find_wine "$G_APP")
+}
+
+game_reg() {
+  WINEPREFIX="$G_PFX" WINELOADER="$G_WINE" WINEDEBUG=-all "$G_WINE" reg "$@" >/dev/null 2>&1
+}
+
+game_status() {
+  echo "[$G_APP] $G_NAME:"
+  if [ ! -d "$G_BIN" ]; then
+    echo "  game folder: not installed ($G_BIN)"
+    return
+  fi
+  for d in $G_DLLS; do
+    if [ ! -f "$G_BIN/$d.dll" ]; then echo "  game folder: no $d.dll"
+    elif cmp -s "$LIBDIR/$d.dll" "$G_BIN/$d.dll"; then echo "  game folder: padbridge $d.dll, current build"
+    else echo "  game folder: $d.dll, not the current build"
+    fi
+    grep -q "^\"$d\"=\"native,builtin\"" "$G_PFX/user.reg" 2>/dev/null \
+      && echo "  prefix: $d override set" || echo "  prefix: no $d override"
+  done
+  grep -q '"EnableHidraw"=.*2DC8:3016' "$G_PFX/system.reg" 2>/dev/null \
+    && echo "  prefix: raw HID for the 8BitDo on" || echo "  prefix: raw HID for the 8BitDo off"
+}
+
+targets() {
+  if [ "$APP_SEL" != all ]; then
+    echo "$APP_SEL"
+    return
+  fi
+  apps="1771300 990080"
+  if [ -f "$GAMES_CONF" ]; then
+    while IFS='|' read -r g_app _rest; do
+      case "$g_app" in ''|'#'*) continue ;; esac
+      case " $apps " in
+        *" $g_app "*) ;;
+        *) apps="$apps $g_app" ;;
+      esac
+    done < "$GAMES_CONF"
+  fi
+  echo "$apps"
+}
+
 status() {
   m=$(conf_get mode)
   if [ "$m" = off ]; then
@@ -56,16 +143,13 @@ status() {
   else
     echo "mode: ${m:-dualsense (default)}"
   fi
-  for d in $DLLS; do
-    if [ ! -f "$BIN/$d.dll" ]; then echo "game folder: no $d.dll"
-    elif cmp -s "$LIBDIR/$d.dll" "$BIN/$d.dll"; then echo "game folder: padbridge $d.dll, current build"
-    else echo "game folder: $d.dll, not the current build"
+  for app in $(targets); do
+    load_game "$app"
+    if [ "$HAS_OVERRIDE" = 0 ] && [ "$APP_SEL" = all ] && [ ! -d "$G_BIN" ]; then
+      continue
     fi
-    grep -q "^\"$d\"=\"native,builtin\"" "$PREFIX/user.reg" 2>/dev/null \
-      && echo "prefix: $d override set" || echo "prefix: no $d override"
+    game_status
   done
-  grep -q '"EnableHidraw"=.*2DC8:3016' "$PREFIX/system.reg" 2>/dev/null \
-    && echo "prefix: raw HID for the 8BitDo on" || echo "prefix: raw HID for the 8BitDo off"
 }
 
 case "$MODE" in
@@ -78,42 +162,61 @@ on)
 *) die "usage: padbridge-mode xbox|dualsense|off|on|status" ;;
 esac
 
-[ -d "$BIN" ] || die "game not found at $BIN (set GAME_DIR)"
-[ -f "$PREFIX/system.reg" ] || die "Wine prefix not found at $PREFIX (set PREFIX)"
-[ -x "$WINE" ] || die "Bridgeplay's wine not found (set WINE)"
-pgrep -f "KingdomCome[.]exe" >/dev/null 2>&1 && die "close the game first"
+# Validate all target games first so we don't half-apply across games.
+APPLIED_APPS=""
+for app in $(targets); do
+  load_game "$app"
+  if [ "$HAS_OVERRIDE" = 0 ] && [ "$APP_SEL" = all ] && { [ ! -d "$G_BIN" ] || [ ! -f "$G_PFX/system.reg" ]; }; then
+    continue
+  fi
+  [ -d "$G_BIN" ] || die "game not found at $G_BIN (set GAME_DIR)"
+  [ -f "$G_PFX/system.reg" ] || die "Wine prefix not found at $G_PFX (set PREFIX)"
+  [ -x "$G_WINE" ] || die "Bridgeplay's wine not found for $G_NAME (set WINE)"
+  if [ "${PADBRIDGE_FROM_LAUNCH:-0}" != 1 ] && pgrep -f "$G_PAT" >/dev/null 2>&1; then
+    die "close $G_NAME first"
+  fi
+  if [ "$MODE" = xbox ]; then
+    for d in $G_DLLS; do
+      [ -f "$LIBDIR/$d.dll" ] || die "$LIBDIR/$d.dll missing: run ./build.sh first"
+    done
+  fi
+  APPLIED_APPS="$APPLIED_APPS $app"
+done
+
+for app in $APPLIED_APPS; do
+  load_game "$app"
+  if [ "$MODE" = xbox ]; then
+    for d in $G_DLLS; do
+      cp "$LIBDIR/$d.dll" "$G_BIN/$d.dll"
+      game_reg add "HKCU\\Software\\Wine\\AppDefaults\\$G_EXE\\DllOverrides" /v "$d" /d native,builtin /f \
+        || die "could not set the $d override in $G_NAME's Wine prefix ($G_WINE reg failed)"
+    done
+    game_reg add 'HKLM\System\CurrentControlSet\Services\winebus' /v EnableHidraw /t REG_MULTI_SZ /d '2DC8:3016' /f \
+      || die "could not set EnableHidraw in $G_NAME's Wine prefix ($G_WINE reg failed)"
+  else
+    for d in $G_DLLS; do
+      rm -f "$G_BIN/$d.dll"
+      game_reg delete "HKCU\\Software\\Wine\\AppDefaults\\$G_EXE\\DllOverrides" /v "$d" /f || true
+    done
+    game_reg delete 'HKLM\System\CurrentControlSet\Services\winebus' /v EnableHidraw /f || true
+  fi
+  # Wait for the wineserver to exit: it writes the registry out then. Bridgeplay's
+  # launcher wine runs the runner's wineserver.
+  SERVER=$(ls -d "$HOME/Library/Application Support/bridgeplay/runners/"*/CrossOver/bin/wineserver 2>/dev/null | sort -V | tail -1)
+  [ -x "$(dirname "$G_WINE")/wineserver" ] && SERVER="$(dirname "$G_WINE")/wineserver"
+  [ -x "$SERVER" ] && WINEPREFIX="$G_PFX" "$SERVER" -w 2>/dev/null || true
+done
 
 if [ "$MODE" = xbox ]; then
-  for d in $DLLS; do
-    [ -f "$LIBDIR/$d.dll" ] || die "$LIBDIR/$d.dll missing: run ./build.sh first"
-  done
-  for d in $DLLS; do
-    cp "$LIBDIR/$d.dll" "$BIN/$d.dll"
-    reg add 'HKCU\Software\Wine\AppDefaults\KingdomCome.exe\DllOverrides' /v "$d" /d native,builtin /f \
-      || die "could not set the $d override in the Wine prefix ($WINE reg failed)"
-  done
-  reg add 'HKLM\System\CurrentControlSet\Services\winebus' /v EnableHidraw /t REG_MULTI_SZ /d '2DC8:3016' /f \
-    || die "could not set EnableHidraw in the Wine prefix ($WINE reg failed)"
   set_conf mode xbox
   set_conf mode_before_off
+elif [ "$MODE" = off ]; then
+  was=$(conf_get mode)
+  [ "$was" = off ] || set_conf mode_before_off "${was:-dualsense}"
+  set_conf mode off
 else
-  for d in $DLLS; do
-    rm -f "$BIN/$d.dll"
-    reg delete 'HKCU\Software\Wine\AppDefaults\KingdomCome.exe\DllOverrides' /v "$d" /f || true
-  done
-  reg delete 'HKLM\System\CurrentControlSet\Services\winebus' /v EnableHidraw /f || true
-  if [ "$MODE" = off ]; then
-    was=$(conf_get mode)
-    [ "$was" = off ] || set_conf mode_before_off "${was:-dualsense}"
-    set_conf mode off
-  else
-    set_conf mode dualsense
-    set_conf mode_before_off
-  fi
+  set_conf mode dualsense
+  set_conf mode_before_off
 fi
-# Wait for the wineserver to exit: it writes the registry out then. Bridgeplay's
-# launcher wine runs the runner's wineserver.
-SERVER=$(ls -d "$HOME/Library/Application Support/bridgeplay/runners/"*/CrossOver/bin/wineserver 2>/dev/null | sort -V | tail -1)
-[ -x "$(dirname "$WINE")/wineserver" ] && SERVER="$(dirname "$WINE")/wineserver"
-[ -x "$SERVER" ] && WINEPREFIX="$PREFIX" "$SERVER" -w 2>/dev/null || true
+
 status
