@@ -29,6 +29,9 @@ enum {
 // Starts the reader and rumble threads once. Safe to call from any thread.
 void pad_start(void);
 
+// Stops rumble at process exit without blocking on locks a killed thread may hold.
+void pad_stop(void);
+
 // Whether the game should see a pad, and the latest state. *seq changes with
 // every new state. Returns FALSE when no pad has been seen (or it was lost and
 // keep_alive is off).

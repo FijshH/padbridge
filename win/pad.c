@@ -311,6 +311,9 @@ static CRITICAL_SECTION rumble_cs;
 static CONDITION_VARIABLE rumble_cv;
 static float want_low, want_high;
 static BOOL rumble_dirty;
+static volatile LONG pad_started;
+static volatile LONG pad_exiting;
+static volatile LONG pad_motors_on;
 
 static ULONGLONG now_us(void) {
     static LARGE_INTEGER f;
@@ -321,11 +324,22 @@ static ULONGLONG now_us(void) {
 }
 
 static BOOL send_motors(uint8_t left, uint8_t right) {
+    BOOL nonzero = left || right;
+    if (nonzero && InterlockedCompareExchange(&pad_exiting, 0, 0)) return FALSE;
     uint8_t r[256] = {0x81, 0x11, 0x04, 0x08, 0, 0, left, right};
-    if (left || right) r[4] = 200;
+    if (nonzero) r[4] = 200;
     AcquireSRWLockShared(&write_lock);
     DWORD w = 0, len = out_len > sizeof r ? sizeof r : out_len;
-    BOOL ok = write_dev != INVALID_HANDLE_VALUE && WriteFile(write_dev, r, len, &w, NULL);
+    BOOL ok = FALSE;
+    if (write_dev != INVALID_HANDLE_VALUE) {
+        if (nonzero && InterlockedCompareExchange(&pad_exiting, 0, 0)) {
+            ReleaseSRWLockShared(&write_lock);
+            return FALSE;
+        }
+        if (nonzero) InterlockedExchange(&pad_motors_on, 1);
+        ok = WriteFile(write_dev, r, len, &w, NULL);
+        if (!nonzero && ok) InterlockedExchange(&pad_motors_on, 0);
+    }
     ReleaseSRWLockShared(&write_lock);
     return ok;
 }
@@ -400,6 +414,11 @@ static DWORD WINAPI rumble_thread(void *arg) {
         float lo = want_low, hi = want_high;
         rumble_dirty = FALSE;
         LeaveCriticalSection(&rumble_cs);
+
+        if (InterlockedCompareExchange(&pad_exiting, 0, 0)) {
+            if (sent_l || sent_r || InterlockedCompareExchange(&pad_motors_on, 0, 0)) send_motors(0, 0);
+            return 0;
+        }
 
         AcquireSRWLockShared(&write_lock);
         DWORD g = device_generation;
@@ -547,6 +566,7 @@ static void wake_rumble(void) {
 }
 
 void pad_rumble(float low, float high) {
+    if (InterlockedCompareExchange(&pad_exiting, 0, 0)) return;
     pad_start();
     if (!(low > 0.0f)) low = 0.0f;
     else if (low > 1.0f) low = 1.0f;
@@ -570,6 +590,7 @@ static BOOL CALLBACK start_once(INIT_ONCE *once, void *param, void **ctx) {
     InitializeCriticalSection(&log_cs);
     InitializeCriticalSection(&rumble_cs);
     InitializeConditionVariable(&rumble_cv);
+    InterlockedExchange(&pad_started, 1);
     find_home();
     load_config();
     open_log();
@@ -589,11 +610,22 @@ static BOOL CALLBACK start_once(INIT_ONCE *once, void *param, void **ctx) {
     return TRUE;
 }
 
-// Nothing stops the motors at exit: the game has its own stop-all, which sets
-// every user's rumble to zero, and the receiver stops a motor report's motors
-// after its 200 ms anyway (also when the game crashes). At process exit
-// Wine has already killed the threads, possibly inside a lock, so writing then
-// could hang the exit.
+// Stops the motors at process exit without blocking on any lock a killed thread
+// could still hold: mark exiting so rumble_thread sends no further non-zero
+// refreshes, then best-effort write a zero motor report if motors are active.
+void pad_stop(void) {
+    InterlockedExchange(&pad_exiting, 1);
+    if (!InterlockedCompareExchange(&pad_started, 0, 0)) return;
+    if (!InterlockedCompareExchange(&pad_motors_on, 0, 0)) return;
+    if (!TryAcquireSRWLockShared(&write_lock)) return;
+    if (write_dev != INVALID_HANDLE_VALUE) {
+        uint8_t r[256] = {0x81, 0x11, 0x04, 0x08, 0, 0, 0, 0};
+        DWORD w = 0, len = out_len > sizeof r ? sizeof r : out_len;
+        if (WriteFile(write_dev, r, len, &w, NULL)) InterlockedExchange(&pad_motors_on, 0);
+    }
+    ReleaseSRWLockShared(&write_lock);
+}
+
 void pad_start(void) {
     static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
     InitOnceExecuteOnce(&once, start_once, NULL, NULL);

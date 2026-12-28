@@ -185,5 +185,6 @@ const char *WINAPI padbridge_version(void) { return PB_WIN_VERSION; }
 BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, void *reserved) {
     (void)reserved;
     if (reason == DLL_PROCESS_ATTACH) DisableThreadLibraryCalls(inst);
+    else if (reason == DLL_PROCESS_DETACH) pad_stop();
     return TRUE;
 }
